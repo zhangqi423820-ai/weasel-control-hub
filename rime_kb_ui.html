@@ -1,0 +1,710 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<style>
+  :root {
+    /* 玄夜：浓郁画卷风（玄配图直接铺陈于全部键帽顶面，键隙深墨鎏金收口） */
+    --case-bg: #0D1015;
+    --case-rim: rgba(216, 186, 119, 0.56);
+    --case-shadow: 1.4px 2.0px 0 rgba(0, 0, 0, 0.55), 0 10px 24px rgba(0, 0, 0, 0.44);
+    --plate-bg: #07090D;
+
+    --k-skirt: #040508;
+    --k-rim: rgba(216, 186, 119, 0.24);
+    --k-rim-hover: rgba(242, 218, 160, 0.65);
+    --k-veil: rgba(8, 10, 14, 0.08);
+    --m-veil: rgba(8, 10, 14, 0.22);
+    --k-hover-veil: rgba(242, 218, 160, 0.09);
+
+    --k-fg: #FBF4E4;
+    --k-sub: #DFC897;
+    --m-fg: #EBD090;
+    --k-shadow: 0 1px 3px rgba(0, 0, 0, 0.96), 0 0 8px rgba(0, 0, 0, 0.78);
+    --k-svg-shadow: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.95));
+
+    --gold: #E6C77E;
+    --gold-glow: rgba(230, 199, 126, 0.52);
+    --seal: #E05A4D;
+    --seal-glow: rgba(224, 90, 77, 0.52);
+    --key-art-url: none;
+  }
+
+  body.day {
+    /* 素日：浓郁画卷风（素配图直接铺陈于全部键帽顶面，宣白古金键隙） */
+    --case-bg: #EFE7D8;
+    --case-rim: rgba(181, 143, 68, 0.64);
+    --case-shadow: 1.4px 2.0px 0 rgba(122, 106, 78, 0.26), 0 10px 22px rgba(122, 106, 78, 0.18);
+    --plate-bg: #D5C8B0;
+
+    --k-skirt: #A99778;
+    --k-rim: rgba(166, 126, 51, 0.34);
+    --k-rim-hover: rgba(150, 109, 36, 0.72);
+    --k-veil: rgba(253, 247, 239, 0.06);
+    --m-veil: rgba(145, 118, 72, 0.13);
+    --k-hover-veil: rgba(255, 252, 244, 0.16);
+
+    --k-fg: #1F1810;
+    --k-sub: #5E4B2E;
+    --m-fg: #4B381B;
+    --k-shadow: 0 0 4px rgba(253, 247, 239, 0.96), 0 1px 2px rgba(253, 247, 239, 0.92), 0 0 9px rgba(253, 247, 239, 0.72);
+    --k-svg-shadow: drop-shadow(0 0 3px rgba(253, 247, 239, 0.95));
+
+    --gold: #A87A20;
+    --gold-glow: rgba(168, 122, 32, 0.42);
+    --seal: #B8342A;
+    --seal-glow: rgba(184, 52, 42, 0.42);
+  }
+
+  * {
+    box-sizing: border-box;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-user-drag: none;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: transparent;
+    font-family: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  }
+
+  .stage {
+    width: 100%;
+    height: 100%;
+    padding: 8px 10px 12px 10px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .chassis {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    border-radius: 10px;
+    padding: 6px;
+    background: var(--case-bg);
+    box-shadow:
+      var(--case-shadow),
+      inset 0 0 0 1px var(--case-rim);
+    overflow: hidden;
+    cursor: grab;
+  }
+  .chassis:active {
+    cursor: grabbing;
+  }
+
+  .plate {
+    position: relative;
+    z-index: 2;
+    width: 100%;
+    height: 100%;
+    border-radius: 7px;
+    padding: 3px;
+    background: var(--plate-bg);
+    box-shadow: inset 0 1px 4px rgba(0, 0, 0, 0.32);
+    display: flex;
+    flex-direction: column;
+    gap: 3.5px;
+  }
+
+  .row {
+    flex: 1;
+    display: flex;
+    align-items: stretch;
+    gap: 3.5px;
+  }
+  .row.row-top {
+    flex: 0.86;
+  }
+
+  /* 全幅跨键帽热升华画卷键帽：每个键帽顶面精准映射整幅配图的对应切片，按下随动 */
+  .key {
+    position: relative;
+    flex: var(--u, 1);
+    border-radius: 5.5px;
+    overflow: hidden;
+    background: var(--case-bg);
+    box-shadow:
+      0 1.8px 0 var(--k-skirt),
+      0 2px 4px rgba(0, 0, 0, 0.24),
+      inset 0 1px 0 rgba(255, 255, 255, 0.14),
+      inset 0 0 0 1px var(--k-rim);
+    color: var(--k-fg);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transform: translateY(0) scale(1);
+    transition:
+      transform 135ms cubic-bezier(0.22, 1.4, 0.36, 1),
+      box-shadow 135ms cubic-bezier(0.22, 1.4, 0.36, 1);
+    will-change: transform, box-shadow;
+  }
+
+  /* 画卷映射层 */
+  .key::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    background-image: var(--key-art-url);
+    background-size: var(--art-w, 770px) var(--art-h, 230px);
+    background-position: var(--art-x, 0px) var(--art-y, 0px);
+    background-repeat: no-repeat;
+  }
+
+  /* 极轻立体抛光与修饰键微调压层（保持浓郁原画质感） */
+  .key::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    pointer-events: none;
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.05) 0%, var(--k-veil) 100%);
+    transition: background 90ms ease;
+  }
+
+  .key.mod {
+    color: var(--m-fg);
+  }
+  .key.mod::after {
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.03) 0%, var(--m-veil) 100%);
+  }
+
+  .key:hover {
+    box-shadow:
+      0 1.8px 0 var(--k-skirt),
+      0 3px 7px rgba(0, 0, 0, 0.28),
+      inset 0 0 0 1px var(--k-rim-hover);
+  }
+  .key:hover::after {
+    background: var(--k-hover-veil);
+  }
+
+  /* 游戏级 30ms 顿帧下沉 + 流金瞬闪 */
+  .key.down {
+    transform: translateY(2px) scale(0.962);
+    transition: transform 22ms cubic-bezier(0.2, 0.9, 0.3, 1), box-shadow 22ms ease;
+    box-shadow:
+      0 0 0 var(--k-skirt),
+      inset 0 0 0 1.35px var(--gold),
+      0 0 10px var(--gold-glow);
+  }
+
+  .key.flash {
+    box-shadow:
+      0 1.8px 0 var(--k-skirt),
+      inset 0 0 0 1.2px rgba(230, 199, 126, 0.78),
+      0 0 9px rgba(230, 199, 126, 0.30);
+  }
+
+  /* 高定底灯带组合键 / Fn / Caps 状态 */
+  .key.latch {
+    box-shadow:
+      0 1.2px 0 var(--k-skirt),
+      inset 0 0 0 1.25px var(--gold),
+      0 0 9px var(--gold-glow);
+  }
+  .key.lock {
+    box-shadow:
+      0 1.2px 0 var(--k-skirt),
+      inset 0 0 0 1.35px var(--seal),
+      0 0 10px var(--seal-glow);
+  }
+
+  .led {
+    position: absolute;
+    left: 50%;
+    bottom: 2.5px;
+    transform: translateX(-50%);
+    width: 18px;
+    height: 2.2px;
+    border-radius: 2px;
+    z-index: 3;
+    opacity: 0;
+    transition: opacity 110ms ease, width 130ms ease;
+  }
+  .key.latch .led {
+    opacity: 1;
+    width: 18px;
+    background: var(--gold);
+    box-shadow: 0 0 6px var(--gold-glow);
+  }
+  .key.lock .led {
+    opacity: 1;
+    width: 24px;
+    background: var(--seal);
+    box-shadow: 0 0 7px var(--seal-glow);
+  }
+
+  /* 字标：清晰立体微晕，压住浓墨重彩画卷依然一眼可辨 */
+  .lbl-wrap {
+    position: relative;
+    z-index: 2;
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+    line-height: 1.05;
+    gap: 1px;
+  }
+  .lbl-main {
+    font-size: 13.5px;
+    font-weight: 600;
+    letter-spacing: 0.15px;
+    text-shadow: var(--k-shadow);
+    transition: color 100ms ease, font-size 100ms ease;
+  }
+  .key.mod .lbl-main {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.2px;
+  }
+  .key.space-key .lbl-main {
+    width: 30px;
+    height: 2px;
+    border-radius: 2px;
+    background: currentColor;
+    opacity: 0.46;
+    box-shadow: var(--k-shadow);
+  }
+  .lbl-sub {
+    font-size: 9.5px;
+    font-weight: 600;
+    color: var(--k-sub);
+    text-shadow: var(--k-shadow);
+    transition: color 100ms ease, font-size 100ms ease;
+  }
+
+  body.shift-on .key.dual .lbl-sub {
+    color: var(--gold);
+    font-size: 11px;
+  }
+  body.shift-on .key.dual .lbl-main {
+    opacity: 0.62;
+    font-size: 10.5px;
+  }
+
+  .key svg {
+    position: relative;
+    z-index: 2;
+    width: 15px;
+    height: 15px;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.75;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    filter: var(--k-svg-shadow);
+    pointer-events: none;
+  }
+  .key svg.win-ico {
+    width: 13px;
+    height: 13px;
+    fill: currentColor;
+    stroke: none;
+  }
+</style>
+</head>
+<body class="night">
+  <div class="stage">
+    <div class="chassis" id="chassis">
+      <div class="plate" id="plate"></div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  /* ── 1. Web Audio API 多音轨低延迟麻将机械轴音 (<5ms) ── */
+  let audioCtx = null;
+  let soundEnabled = true;
+
+  function playThock(isFunc) {
+    if (!soundEnabled) return;
+    try {
+      if (!audioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        audioCtx = new AC();
+      }
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      const now = audioCtx.currentTime;
+
+      const oscLo = audioCtx.createOscillator();
+      const gainLo = audioCtx.createGain();
+      oscLo.type = 'triangle';
+      const baseHz = isFunc ? 275 : 370 + (Math.random() * 24 - 12);
+      oscLo.frequency.setValueAtTime(baseHz * 1.48, now);
+      oscLo.frequency.exponentialRampToValueAtTime(baseHz * 0.62, now + 0.032);
+      gainLo.gain.setValueAtTime(0.001, now);
+      gainLo.gain.linearRampToValueAtTime(isFunc ? 0.22 : 0.19, now + 0.0025);
+      gainLo.gain.exponentialRampToValueAtTime(0.0008, now + 0.038);
+      oscLo.connect(gainLo).connect(audioCtx.destination);
+      oscLo.start(now);
+      oscLo.stop(now + 0.042);
+
+      const oscHi = audioCtx.createOscillator();
+      const gainHi = audioCtx.createGain();
+      oscHi.type = 'sine';
+      oscHi.frequency.setValueAtTime(isFunc ? 1750 : 2350, now);
+      oscHi.frequency.exponentialRampToValueAtTime(860, now + 0.011);
+      gainHi.gain.setValueAtTime(0.001, now);
+      gainHi.gain.linearRampToValueAtTime(0.085, now + 0.0015);
+      gainHi.gain.exponentialRampToValueAtTime(0.0008, now + 0.014);
+      oscHi.connect(gainHi).connect(audioCtx.destination);
+      oscHi.start(now);
+      oscHi.stop(now + 0.016);
+    } catch (_) {}
+  }
+
+  /* ── 2. 微软 Win11 传统 5 行布局矩阵（每行总宽 16.00u，↑ 与 ↓ 精准垂直对齐） ── */
+  const ICONS = {
+    bksp: '<svg viewBox="0 0 24 24"><path d="M21 6H9l-6 6 6 6h12a1.5 1.5 0 0 0 1.5-1.5v-9A1.5 1.5 0 0 0 21 6z"/><path d="M12.5 9.5l5 5M17.5 9.5l-5 5"/></svg>',
+    win:  '<svg class="win-ico" viewBox="0 0 16 16"><rect x="1" y="1" width="6.2" height="6.2" rx="0.6"/><rect x="8.8" y="1" width="6.2" height="6.2" rx="0.6"/><rect x="1" y="8.8" width="6.2" height="6.2" rx="0.6"/><rect x="8.8" y="8.8" width="6.2" height="6.2" rx="0.6"/></svg>',
+    mic:  '<svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3M9 21h6"/></svg>',
+    up:   '<svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg>',
+    down: '<svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>',
+    left: '<svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg>',
+    right:'<svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>',
+  };
+
+  const ROWS = [
+    // Row 1: 1.15 + 13*1.00 + 1.85 = 16.00 (Fn 激活时 1..= 切 F1..F12)
+    {
+      cls: 'row-top',
+      keys: [
+        { lbl: 'Esc', vk: 0x1B, u: 1.15, mod: true },
+        { lbl: '`', sub: '~', vk: 0xC0, u: 1 },
+        { lbl: '1', sub: '!', vk: 0x31, fnLbl: 'F1', fnVk: 0x70, u: 1 },
+        { lbl: '2', sub: '@', vk: 0x32, fnLbl: 'F2', fnVk: 0x71, u: 1 },
+        { lbl: '3', sub: '#', vk: 0x33, fnLbl: 'F3', fnVk: 0x72, u: 1 },
+        { lbl: '4', sub: '$', vk: 0x34, fnLbl: 'F4', fnVk: 0x73, u: 1 },
+        { lbl: '5', sub: '%', vk: 0x35, fnLbl: 'F5', fnVk: 0x74, u: 1 },
+        { lbl: '6', sub: '^', vk: 0x36, fnLbl: 'F6', fnVk: 0x75, u: 1 },
+        { lbl: '7', sub: '&', vk: 0x37, fnLbl: 'F7', fnVk: 0x76, u: 1 },
+        { lbl: '8', sub: '*', vk: 0x38, fnLbl: 'F8', fnVk: 0x77, u: 1 },
+        { lbl: '9', sub: '(', vk: 0x39, fnLbl: 'F9', fnVk: 0x78, u: 1 },
+        { lbl: '0', sub: ')', vk: 0x30, fnLbl: 'F10', fnVk: 0x79, u: 1 },
+        { lbl: '-', sub: '_', vk: 0xBD, fnLbl: 'F11', fnVk: 0x7A, u: 1 },
+        { lbl: '=', sub: '+', vk: 0xBB, fnLbl: 'F12', fnVk: 0x7B, u: 1 },
+        { icon: 'bksp', vk: 0x08, u: 1.85, mod: true },
+      ]
+    },
+    // Row 2: 1.50 + 12*1.00 + 1.20 + 1.30 = 16.00
+    {
+      keys: [
+        { lbl: 'Tab', vk: 0x09, u: 1.50, mod: true },
+        { lbl: 'q', vk: 0x51, u: 1 }, { lbl: 'w', vk: 0x57, u: 1 }, { lbl: 'e', vk: 0x45, u: 1 },
+        { lbl: 'r', vk: 0x52, u: 1 }, { lbl: 't', vk: 0x54, u: 1 }, { lbl: 'y', vk: 0x59, u: 1 },
+        { lbl: 'u', vk: 0x55, u: 1 }, { lbl: 'i', vk: 0x49, u: 1 }, { lbl: 'o', vk: 0x4F, u: 1 },
+        { lbl: 'p', vk: 0x50, u: 1 },
+        { lbl: '[', sub: '{', vk: 0xDB, u: 1 },
+        { lbl: ']', sub: '}', vk: 0xDD, u: 1 },
+        { lbl: '\\', sub: '|', vk: 0xDC, u: 1.20 },
+        { lbl: 'Del', vk: 0x2E, u: 1.30, mod: true },
+      ]
+    },
+    // Row 3: 1.90 + 11*1.04 + 2.66 = 16.00
+    {
+      keys: [
+        { lbl: 'Caps', vk: 0x14, u: 1.90, mod: true, role: 'caps' },
+        { lbl: 'a', vk: 0x41, u: 1.04 }, { lbl: 's', vk: 0x53, u: 1.04 }, { lbl: 'd', vk: 0x44, u: 1.04 },
+        { lbl: 'f', vk: 0x46, u: 1.04 }, { lbl: 'g', vk: 0x47, u: 1.04 }, { lbl: 'h', vk: 0x48, u: 1.04 },
+        { lbl: 'j', vk: 0x4A, u: 1.04 }, { lbl: 'k', vk: 0x4B, u: 1.04 }, { lbl: 'l', vk: 0x4C, u: 1.04 },
+        { lbl: ';', sub: ':', vk: 0xBA, u: 1.04 },
+        { lbl: "'", sub: '"', vk: 0xDE, u: 1.04 },
+        { lbl: '回车', vk: 0x0D, u: 2.66, mod: true },
+      ]
+    },
+    // Row 4: 2.35 + 10*1.02 + 1.10 + 2.35 = 16.00
+    {
+      keys: [
+        { lbl: 'Shift', vk: 0x10, u: 2.35, mod: true, role: 'shift' },
+        { lbl: 'z', vk: 0x5A, u: 1.02 }, { lbl: 'x', vk: 0x58, u: 1.02 }, { lbl: 'c', vk: 0x43, u: 1.02 },
+        { lbl: 'v', vk: 0x56, u: 1.02 }, { lbl: 'b', vk: 0x42, u: 1.02 }, { lbl: 'n', vk: 0x4E, u: 1.02 },
+        { lbl: 'm', vk: 0x4D, u: 1.02 },
+        { lbl: ',', sub: '<', vk: 0xBC, u: 1.02 },
+        { lbl: '.', sub: '>', vk: 0xBE, u: 1.02 },
+        { lbl: '/', sub: '?', vk: 0xBF, u: 1.02 },
+        { icon: 'up', vk: 0x26, u: 1.10, mod: true },
+        { lbl: 'Shift', vk: 0x10, u: 2.35, mod: true, role: 'shift' },
+      ]
+    },
+    // Row 5: 1.15 + 4*1.05 + 3.90 + 5*1.10 + 1.25 = 16.00
+    {
+      keys: [
+        { lbl: 'Ctrl', vk: 0x11, u: 1.15, mod: true, role: 'ctrl' },
+        { lbl: 'Fn', vk: 0, u: 1.05, mod: true, role: 'fn' },
+        { icon: 'win', vk: 0x5B, u: 1.05, mod: true, role: 'win' },
+        { lbl: 'Alt', vk: 0x12, u: 1.05, mod: true, role: 'alt' },
+        { icon: 'mic', vk: 0, u: 1.05, mod: true, role: 'voice' },
+        { lbl: '', vk: 0x20, u: 3.90, space: true },
+        { lbl: 'Alt', vk: 0x12, u: 1.10, mod: true, role: 'alt' },
+        { lbl: 'Ctrl', vk: 0x11, u: 1.10, mod: true, role: 'ctrl' },
+        { icon: 'left', vk: 0x25, u: 1.10, mod: true },
+        { icon: 'down', vk: 0x28, u: 1.10, mod: true },
+        { icon: 'right', vk: 0x27, u: 1.10, mod: true },
+        { lbl: '简体', vk: 0, u: 1.25, mod: true, role: 'simp' },
+      ]
+    }
+  ];
+
+  let bridge = null;
+  let fnActive = false;
+  let isTrad = false;
+  const modStates = { ctrl: 0, shift: 0, alt: 0, win: 0, caps: 0 };
+  const lastModClick = { ctrl: 0, shift: 0, alt: 0, win: 0 };
+  const keyNodes = [];
+  const plate = document.getElementById('plate');
+
+  /* ── 3. 构建 DOM ── */
+  ROWS.forEach(rowDef => {
+    const rowEl = document.createElement('div');
+    rowEl.className = 'row' + (rowDef.cls ? ' ' + rowDef.cls : '');
+    rowDef.keys.forEach(def => {
+      const k = document.createElement('div');
+      k.className = 'key' + (def.mod ? ' mod' : '') + (def.sub ? ' dual' : '') + (def.space ? ' space-key' : '');
+      k.style.setProperty('--u', def.u || 1);
+
+      if (def.icon) {
+        k.innerHTML = ICONS[def.icon];
+      } else {
+        const wrap = document.createElement('div');
+        wrap.className = 'lbl-wrap';
+        if (def.sub) {
+          const sub = document.createElement('span');
+          sub.className = 'lbl-sub';
+          sub.textContent = def.sub;
+          wrap.appendChild(sub);
+          k._subEl = sub;
+        }
+        const main = document.createElement('span');
+        main.className = 'lbl-main';
+        main.textContent = def.lbl || '';
+        wrap.appendChild(main);
+        k._mainEl = main;
+        k.appendChild(wrap);
+      }
+
+      if (def.role && ['ctrl', 'shift', 'alt', 'win', 'caps', 'fn', 'simp'].includes(def.role)) {
+        const led = document.createElement('div');
+        led.className = 'led';
+        k.appendChild(led);
+      }
+
+      k._def = def;
+      k.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        e.stopPropagation();
+        triggerPress(k, def);
+      });
+      rowEl.appendChild(k);
+      keyNodes.push(k);
+    });
+    plate.appendChild(rowEl);
+  });
+
+  /* ── 4. 全幅跨键帽画卷 UV 映射（按原图真实宽高比 cover 无拉伸铺满所有键帽） ── */
+  let artNatW = 1600, artNatH = 900;
+
+  function syncKeycapArtworkUV() {
+    const pr = plate.getBoundingClientRect();
+    if (pr.width < 10 || pr.height < 10) return;
+
+    const imgRatio = artNatW / Math.max(1, artNatH);
+    const boxRatio = pr.width / pr.height;
+    let drawW, drawH;
+    if (boxRatio > imgRatio) {
+      drawW = pr.width;
+      drawH = pr.width / imgRatio;
+    } else {
+      drawH = pr.height;
+      drawW = pr.height * imgRatio;
+    }
+    // 水平居中，垂直锚定 76% 让国潮云海与描金笔触最丰富的区域完整铺在键帽上
+    const baseOffX = (pr.width - drawW) * 0.5;
+    const baseOffY = (pr.height - drawH) * 0.76;
+
+    for (const k of keyNodes) {
+      const kr = k.getBoundingClientRect();
+      const ox = kr.left - pr.left;
+      const oy = kr.top - pr.top;
+      k.style.setProperty('--art-w', drawW.toFixed(1) + 'px');
+      k.style.setProperty('--art-h', drawH.toFixed(1) + 'px');
+      k.style.setProperty('--art-x', (baseOffX - ox).toFixed(1) + 'px');
+      k.style.setProperty('--art-y', (baseOffY - oy).toFixed(1) + 'px');
+    }
+  }
+
+  window.addEventListener('resize', syncKeycapArtworkUV);
+  requestAnimationFrame(syncKeycapArtworkUV);
+
+  /* ── 5. 顿帧反馈 + 按键派发 ── */
+  function syncVisuals() {
+    const shiftOn = modStates.shift > 0;
+    const upper = shiftOn ^ (modStates.caps > 0);
+    document.body.classList.toggle('shift-on', shiftOn);
+
+    for (const k of keyNodes) {
+      const d = k._def;
+      // 修饰键 / Fn / 简繁灯带
+      if (d.role === 'fn') {
+        k.classList.toggle('latch', fnActive);
+      } else if (d.role === 'simp') {
+        k.classList.toggle('latch', isTrad);
+        if (k._mainEl) k._mainEl.textContent = isTrad ? '繁體' : '简体';
+      } else if (d.role && d.role in modStates) {
+        const st = modStates[d.role];
+        k.classList.toggle('latch', st === 1);
+        k.classList.toggle('lock', st === 2);
+      }
+
+      // Fn 层 F1–F12 切换
+      if (d.fnLbl && k._mainEl) {
+        if (fnActive) {
+          k._mainEl.textContent = d.fnLbl;
+          if (k._subEl) k._subEl.style.opacity = '0.28';
+        } else {
+          k._mainEl.textContent = d.lbl;
+          if (k._subEl) k._subEl.style.opacity = '';
+        }
+      } else if (k._mainEl && !d.mod && d.lbl && d.lbl.length === 1 && /[a-z]/i.test(d.lbl)) {
+        k._mainEl.textContent = upper ? d.lbl.toUpperCase() : d.lbl.toLowerCase();
+      }
+    }
+  }
+
+  function triggerPress(el, def) {
+    playThock(!!def.mod || !!def.space);
+    el.classList.remove('flash');
+    el.classList.add('down');
+    clearTimeout(el._hitTimer);
+    clearTimeout(el._flashTimer);
+    el._hitTimer = setTimeout(() => {
+      el.classList.remove('down');
+      el.classList.add('flash');
+      el._flashTimer = setTimeout(() => el.classList.remove('flash'), 120);
+    }, 30);
+
+    // 专属功能键处理
+    if (def.role === 'fn') {
+      fnActive = !fnActive;
+      syncVisuals();
+      return;
+    }
+    if (def.role === 'voice') {
+      if (bridge) bridge.sendCombo(0x48, 'win'); // Win + H 微软语音听写
+      return;
+    }
+    if (def.role === 'simp') {
+      isTrad = !isTrad;
+      if (bridge) bridge.sendCombo(0x46, 'ctrl,shift'); // Ctrl + Shift + F Rime 简繁切换
+      syncVisuals();
+      return;
+    }
+    if (def.role === 'caps') {
+      modStates.caps = modStates.caps ? 0 : 2;
+      if (bridge) bridge.sendTap(0x14);
+      syncVisuals();
+      return;
+    }
+    if (def.role && ['ctrl', 'shift', 'alt', 'win'].includes(def.role)) {
+      const now = performance.now();
+      const prev = modStates[def.role];
+      if (prev === 0) {
+        modStates[def.role] = 1;
+      } else if (prev === 1 && (now - lastModClick[def.role]) < 420) {
+        modStates[def.role] = 2;
+      } else {
+        modStates[def.role] = 0;
+      }
+      lastModClick[def.role] = now;
+      syncVisuals();
+      return;
+    }
+
+    const vk = (fnActive && def.fnVk) ? def.fnVk : def.vk;
+    const activeMods = ['ctrl', 'shift', 'alt', 'win'].filter(m => modStates[m] > 0);
+    if (bridge && vk) {
+      if (activeMods.length > 0) bridge.sendCombo(vk, activeMods.join(','));
+      else bridge.sendTap(vk);
+    }
+
+    let changed = false;
+    ['ctrl', 'shift', 'alt', 'win'].forEach(m => {
+      if (modStates[m] === 1) {
+        modStates[m] = 0;
+        changed = true;
+      }
+    });
+    if (changed) syncVisuals();
+  }
+
+  /* ── 6. 拖动与右键菜单 ── */
+  const chassis = document.getElementById('chassis');
+  let dragging = false;
+  let lastX = 0, lastY = 0;
+  chassis.addEventListener('pointerdown', (e) => {
+    if (e.button === 0 && !e.target.closest('.key')) {
+      dragging = true;
+      lastX = e.screenX;
+      lastY = e.screenY;
+      chassis.setPointerCapture(e.pointerId);
+    }
+  });
+  chassis.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    const dx = e.screenX - lastX;
+    const dy = e.screenY - lastY;
+    if ((dx || dy) && bridge) {
+      bridge.dragDelta(dx, dy);
+      lastX = e.screenX;
+      lastY = e.screenY;
+    }
+  });
+  const endDrag = () => { dragging = false; };
+  chassis.addEventListener('pointerup', endDrag);
+  chassis.addEventListener('pointercancel', endDrag);
+
+  document.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    if (bridge) bridge.openMenu(e.screenX, e.screenY);
+  });
+
+  window.__setTheme = (dn, artUrl) => {
+    document.body.className = (dn === 'day' ? 'day' : 'night') + (modStates.shift > 0 ? ' shift-on' : '');
+    if (artUrl) {
+      document.documentElement.style.setProperty('--key-art-url', `url("${artUrl}")`);
+      const probe = new Image();
+      probe.onload = () => {
+        artNatW = probe.naturalWidth || 1600;
+        artNatH = probe.naturalHeight || 900;
+        syncKeycapArtworkUV();
+      };
+      probe.src = artUrl;
+    }
+    requestAnimationFrame(syncKeycapArtworkUV);
+  };
+  window.__setSound = (on) => { soundEnabled = !!on; };
+  window.__setCaps = (on) => { modStates.caps = on ? 2 : 0; syncVisuals(); };
+
+  if (typeof QWebChannel !== 'undefined' && window.qt && window.qt.webChannelTransport) {
+    new QWebChannel(qt.webChannelTransport, (ch) => {
+      bridge = ch.objects.kb;
+      if (bridge && bridge.onReady) bridge.onReady();
+    });
+  }
+})();
+</script>
+</body>
+</html>

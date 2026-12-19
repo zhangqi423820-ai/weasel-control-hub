@@ -1,0 +1,1978 @@
+"""素玄桌面悬浮状态栏 + 65% 无铬国潮立体全键盘（官方小狼毫徽标、1:1 AGY 贴边、游戏级顿帧打击感、可开关机械轴音效）.
+
+核心特性：
+- 官方原版小狼毫徽标：从本机 WeaselServer.exe 提取高分辨率原版字标并统一素玄配色着色。
+- 零延迟主题同步：本地 UDP (127.0.0.1:47891) + QFileSystemWatcher 事件驱动毫秒级同步中枢主题。
+- 1:1 复刻 AGY 启动台侧边凹耳灵动岛：EDGE_SNAP_THRESHOLD=28、DETACH_PULL_THRESHOLD=34、
+  tab_w=36 / tab_h=65 / corner_r=13 / ear_r=10、190ms OutCubic 融入、175ms OutBack 脱磁（仅上/左/右三边）。
+- 无铬极简国潮 65% 全键盘：零标题栏废话、零多余叉号；懒加载素玄国潮云纹底图；哑光半透玄石/宣纸键帽；
+  游戏级按压打击感（32ms 顿帧 Hitstop + 瞬态流金冲击波纹 + OutBack 弹簧回弹 + 可开关轻脆机械轴音）；
+  高定底灯带式组合键反馈（单次待命流金底灯 / 双击锁定朱砂鎏金灯带）。
+"""
+
+from __future__ import annotations
+
+import ctypes
+from ctypes import wintypes
+import io
+import json
+import math
+import struct
+import subprocess
+import sys
+import time
+import wave
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Set, Tuple
+
+try:
+    import winsound
+except ImportError:
+    winsound = None
+
+from PySide6.QtCore import (
+    QEasingCurve,
+    QFileSystemWatcher,
+    QPoint,
+    QPointF,
+    QRectF,
+    Qt,
+    QTimer,
+    QVariantAnimation,
+)
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QCursor,
+    QFont,
+    QLinearGradient,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QRadialGradient,
+)
+from PySide6.QtNetwork import QHostAddress, QUdpSocket
+from PySide6.QtWidgets import (
+    QApplication,
+    QGridLayout,
+    QHBoxLayout,
+    QMenu,
+    QVBoxLayout,
+    QWidget,
+)
+
+from rime_icons import draw_rime_svg
+
+RIME_DIR = Path(r"D:\ai\AGY\projects\Rime输入法DIY")
+HUB_CFG = RIME_DIR / "hub_state.json"
+BAR_CFG = RIME_DIR / "bar_state.json"
+AGY_DIR = Path(r"D:\ai\AGY\tools\AGYLauncher")
+AGY_CFG = AGY_DIR / "launcher_config.json"
+BG_NIGHT_PATH = AGY_DIR / "玄配图.jpg"
+BG_DAY_PATH = AGY_DIR / "素配图.jpg"
+HUB_VBS = RIME_DIR / "启动小狼毫中枢.vbs"
+KB_SIGNAL_FILE = RIME_DIR / ".open_kb_signal"
+KB_WEB_SCRIPT = RIME_DIR / "rime_kb_web.py"
+PYTHONW_EXE = Path(sys.executable).with_name("pythonw.exe")
+BAR_SYNC_PORT = 47891
+KB_UDP_PORT = 47892
+
+# 加载预烘焙的 2x HiDPI 顶部灵动岛同源云纹丝缎贴图（零 numpy 依赖，常驻仅 ~30MB 内存）
+ASSETS_DIR = RIME_DIR / "assets"
+_ISLAND_PIX_CACHE: Dict[Tuple[str, str], Optional[QPixmap]] = {}
+
+
+def get_island_scene_pixmap(width: int, height: int, dn: str, variant: str = "strip") -> Optional[QPixmap]:
+    name_map = {
+        "strip": "island_top" if width < 140 else "island_bar",
+        "side_left": "island_side_left",
+        "side_right": "island_side_right",
+    }
+    stem = name_map.get(variant, "island_bar")
+    key = (stem, dn)
+    if key not in _ISLAND_PIX_CACHE:
+        p = ASSETS_DIR / f"{stem}_{dn}.png"
+        if p.is_file():
+            pix = QPixmap(str(p))
+            if not pix.isNull():
+                pix.setDevicePixelRatio(2.0)
+                _ISLAND_PIX_CACHE[key] = pix
+            else:
+                _ISLAND_PIX_CACHE[key] = None
+        else:
+            _ISLAND_PIX_CACHE[key] = None
+    return _ISLAND_PIX_CACHE[key]
+
+
+def _send_kb_udp(msg: str) -> None:
+    try:
+        import socket
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setblocking(False)
+        s.sendto(msg.encode("utf-8"), ("127.0.0.1", KB_UDP_PORT))
+        s.close()
+    except Exception:
+        pass
+
+
+def _is_kb_web_running() -> bool:
+    try:
+        h = ctypes.windll.kernel32.OpenMutexW(0x00100000, False, "Global\\RimeXuanjinWebKeyboardMutex_v1")
+        if h:
+            ctypes.windll.kernel32.CloseHandle(h)
+            return True
+    except Exception:
+        pass
+    return False
+
+# ── 与 AGY 启动台 100% 一致的贴边几何与手感常量 ──────────────────────────────
+EDGE_SNAP_THRESHOLD = 28
+DETACH_PULL_THRESHOLD = 34
+SIDE_TAB_W = 36
+SIDE_TAB_H = 65
+SIDE_CORNER_R = 13.0
+SIDE_EAR_R = 10.0
+SIDE_PAD = 16
+SIDE_V_PAD = 16
+
+TOP_TAB_W = 68
+TOP_TAB_H = 30
+TOP_CORNER_R = 12.0
+TOP_EAR_R = 9.0
+TOP_H_PAD = 14
+TOP_V_PAD = 14
+
+BAR_BODY_W = 204
+BAR_BODY_H = 36
+BAR_RADIUS = 10.0
+BAR_SHADOW_PAD = 6
+
+# ── 纯内存合成极轻清脆机械轴音（雨滴/麻将音，零磁盘读写，~1.3KB） ───────────────
+_CLICK_WAV_MAIN: Optional[bytes] = None
+_CLICK_WAV_MOD: Optional[bytes] = None
+
+
+def _synth_thock_wav(base_hz: float = 420.0, click_hz: float = 2150.0, dur_ms: int = 28, gain: float = 0.24) -> bytes:
+    sr = 22050
+    n = int(sr * dur_ms / 1000.0)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        frames = bytearray()
+        for i in range(n):
+            t = i / sr
+            # 1. 极短促的触底高频清脆瞬态（前 4ms）
+            env_hi = math.exp(-t * 680.0)
+            hi = math.sin(2.0 * math.pi * click_hz * t) * env_hi * 0.42
+            # 2. 温润饱满的麻将轴体低频共振（28ms 自然衰减）
+            env_lo = math.exp(-t * 145.0)
+            freq_drop = base_hz * (1.0 + 0.35 * math.exp(-t * 320.0))
+            lo = math.sin(2.0 * math.pi * freq_drop * t) * env_lo * 0.85
+            # 3. 柔和起音包络，避免爆音
+            attack = min(1.0, i / 12.0)
+            val = max(-0.95, min(0.95, (hi + lo) * attack * gain))
+            frames.extend(struct.pack("<h", int(val * 32767)))
+        wf.writeframes(bytes(frames))
+    return buf.getvalue()
+
+
+def play_key_sound(is_func: bool = False) -> None:
+    global _CLICK_WAV_MAIN, _CLICK_WAV_MOD
+    if winsound is None:
+        return
+    try:
+        if _CLICK_WAV_MAIN is None:
+            _CLICK_WAV_MAIN = _synth_thock_wav(440.0, 2250.0, 26, 0.22)
+            _CLICK_WAV_MOD = _synth_thock_wav(320.0, 1650.0, 32, 0.25)
+        wav = _CLICK_WAV_MOD if is_func else _CLICK_WAV_MAIN
+        winsound.PlaySound(wav, winsound.SND_MEMORY | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+    except Exception:
+        pass
+
+
+# ── Win32 底层输入注入与无焦点拦截 ─────────────────────────────────────────
+user32 = ctypes.windll.user32
+
+GWL_EXSTYLE = -20
+WS_EX_NOACTIVATE = 0x08000000
+WS_EX_TOOLWINDOW = 0x00000080
+WM_MOUSEACTIVATE = 0x0021
+MA_NOACTIVATE = 3
+
+INPUT_KEYBOARD = 1
+KEYEVENTF_EXTENDEDKEY = 0x0001
+KEYEVENTF_KEYUP = 0x0002
+MAPVK_VK_TO_VSC = 0
+
+ULONG_PTR = ctypes.c_ulonglong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_ulong
+
+EXTENDED_VKS: Set[int] = {
+    0x21, 0x22, 0x23, 0x24,
+    0x25, 0x26, 0x27, 0x28,
+    0x2D, 0x2E,
+    0x5B, 0x5C,
+    0xA3, 0xA5,
+}
+
+MOD_VKS = {
+    "ctrl": 0x11,
+    "shift": 0x10,
+    "alt": 0x12,
+    "win": 0x5B,
+}
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", wintypes.DWORD),
+        ("wParamL", wintypes.WORD),
+        ("wParamH", wintypes.WORD),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [("ki", KEYBDINPUT), ("mi", MOUSEINPUT), ("hi", HARDWAREINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("union", _INPUT_UNION)]
+
+
+class MSG(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", wintypes.HWND),
+        ("message", wintypes.UINT),
+        ("wParam", wintypes.WPARAM),
+        ("lParam", wintypes.LPARAM),
+        ("time", wintypes.DWORD),
+        ("pt", wintypes.POINT),
+    ]
+
+
+def _send_inputs(items: List[INPUT]) -> None:
+    if not items:
+        return
+    arr = (INPUT * len(items))(*items)
+    user32.SendInput(len(items), arr, ctypes.sizeof(INPUT))
+
+
+def _vk_input(vk: int, key_up: bool = False) -> INPUT:
+    scan = user32.MapVirtualKeyW(vk, MAPVK_VK_TO_VSC)
+    flags = 0
+    if vk in EXTENDED_VKS:
+        flags |= KEYEVENTF_EXTENDEDKEY
+    if key_up:
+        flags |= KEYEVENTF_KEYUP
+    inp = INPUT()
+    inp.type = INPUT_KEYBOARD
+    inp.union.ki = KEYBDINPUT(vk, scan, flags, 0, 0)
+    return inp
+
+
+def send_vk_combo(vk: int, mod_names: List[str]) -> None:
+    seq: List[INPUT] = []
+    mod_vks = [MOD_VKS[m] for m in mod_names if m in MOD_VKS]
+    for mv in mod_vks:
+        seq.append(_vk_input(mv, False))
+    seq.append(_vk_input(vk, False))
+    seq.append(_vk_input(vk, True))
+    for mv in reversed(mod_vks):
+        seq.append(_vk_input(mv, True))
+    _send_inputs(seq)
+
+
+def send_vk_tap(vk: int) -> None:
+    _send_inputs([_vk_input(vk, False), _vk_input(vk, True)])
+
+
+def apply_no_activate_style(widget: QWidget) -> None:
+    try:
+        hwnd = int(widget.winId())
+        ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+    except Exception:
+        pass
+
+
+def handle_no_activate_native(event_type, message) -> Tuple[bool, int]:
+    try:
+        if event_type in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+            msg = MSG.from_address(int(message))
+            if msg.message == WM_MOUSEACTIVATE:
+                return True, MA_NOACTIVATE
+    except Exception:
+        pass
+    return False, 0
+
+
+# ── 与 AGY 启动台 100% 一致的凹耳灵动岛几何路径 ───────────────────────────────
+def build_side_island_paths(
+    rect: QRectF,
+    side: str = "right",
+    radius: float = SIDE_CORNER_R,
+    ear_r: float = SIDE_EAR_R,
+) -> Tuple[QPainterPath, QPainterPath]:
+    x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
+    r = min(radius, max(4.0, w * 0.45), max(4.0, h * 0.36))
+    er = max(0.0, min(ear_r, w - r - 2.0, h * 0.25))
+    c_ear = er * 0.55
+    c_r = r * 0.55
+
+    stroke = QPainterPath()
+    if side == "left":
+        edge_x = x
+        rx = x + w
+        stroke.moveTo(edge_x, y - er)
+        if er > 0.5:
+            stroke.cubicTo(edge_x, y - er + c_ear, edge_x + er - c_ear, y, edge_x + er, y)
+        stroke.lineTo(rx - r, y)
+        stroke.cubicTo(rx - r + c_r, y, rx, y + r - c_r, rx, y + r)
+        stroke.lineTo(rx, y + h - r)
+        stroke.cubicTo(rx, y + h - r + c_r, rx - r + c_r, y + h, rx - r, y + h)
+        if er > 0.5:
+            stroke.lineTo(edge_x + er, y + h)
+            stroke.cubicTo(edge_x + er - c_ear, y + h, edge_x, y + h + er - c_ear, edge_x, y + h + er)
+        else:
+            stroke.lineTo(edge_x, y + h)
+        fill = QPainterPath(stroke)
+        fill.lineTo(edge_x, y - er)
+        fill.closeSubpath()
+        return fill, stroke
+
+    edge_x = x + w
+    stroke.moveTo(edge_x, y - er)
+    if er > 0.5:
+        stroke.cubicTo(edge_x, y - er + c_ear, edge_x - er + c_ear, y, edge_x - er, y)
+    stroke.lineTo(x + r, y)
+    stroke.cubicTo(x + r - c_r, y, x, y + r - c_r, x, y + r)
+    stroke.lineTo(x, y + h - r)
+    stroke.cubicTo(x, y + h - r + c_r, x + r - c_r, y + h, x + r, y + h)
+    if er > 0.5:
+        stroke.lineTo(edge_x - er, y + h)
+        stroke.cubicTo(edge_x - er + c_ear, y + h, edge_x, y + h + er - c_ear, edge_x, y + h + er)
+    else:
+        stroke.lineTo(edge_x, y + h)
+    fill = QPainterPath(stroke)
+    fill.lineTo(edge_x, y - er)
+    fill.closeSubpath()
+    return fill, stroke
+
+
+def build_top_island_paths(
+    rect: QRectF,
+    radius: float = TOP_CORNER_R,
+    ear_r: float = TOP_EAR_R,
+) -> Tuple[QPainterPath, QPainterPath]:
+    x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
+    r = min(radius, max(4.0, h * 0.45), max(4.0, w * 0.35))
+    er = max(0.0, min(ear_r, h - r - 1.5, w * 0.25))
+    c_ear = er * 0.55
+    c_r = r * 0.55
+
+    edge_y = y
+    by = y + h
+    stroke = QPainterPath()
+    stroke.moveTo(x - er, edge_y)
+    if er > 0.5:
+        stroke.cubicTo(x - er + c_ear, edge_y, x, edge_y + er - c_ear, x, edge_y + er)
+    stroke.lineTo(x, by - r)
+    stroke.cubicTo(x, by - r + c_r, x + r - c_r, by, x + r, by)
+    stroke.lineTo(x + w - r, by)
+    stroke.cubicTo(x + w - r + c_r, by, x + w, by - r + c_r, x + w, by - r)
+    if er > 0.5:
+        stroke.lineTo(x + w, edge_y + er)
+        stroke.cubicTo(x + w, edge_y + er - c_ear, x + w + er - c_ear, edge_y, x + w + er, edge_y)
+    else:
+        stroke.lineTo(x + w, edge_y)
+    fill = QPainterPath(stroke)
+    fill.lineTo(x - er, edge_y)
+    fill.closeSubpath()
+    return fill, stroke
+
+
+# ── 与 AGY 启动台顶部灵动岛 100% 一致的素玄色板（图标色相收束优化） ───────────
+THEME_TOKENS = {
+    "night": {
+        "bg_top": "#11151B",
+        "bg_bot": "#11151B",
+        "border": "#D8BA77",
+        "border_hi": "#F2DAA0",
+        "border_alpha": 130,
+        "icon": "#C4AE80",
+        "icon_brand": "#E4C784",
+        "icon_hover": "#F5DFA6",
+        "hover_pill": (216, 186, 119, 36),
+        "press_pill": (216, 186, 119, 64),
+        "shadow": (0, 0, 0, 140),
+        # 软键盘国潮底图护眼墨纱与哑光玄石键帽
+        "kb_veil": (13, 15, 21, 158),
+        "key_fill": (22, 25, 34, 206),
+        "key_hover": (34, 38, 50, 224),
+        "key_press": (16, 18, 26, 238),
+        "key_rim": (214, 184, 118, 62),
+        "key_rim_hi": (244, 217, 150, 175),
+        "mod_fill": (15, 17, 24, 214),
+        "mod_hover": (26, 29, 40, 228),
+        "mod_rim": (214, 184, 118, 46),
+        "key_fg": "#F2EAD9",
+        "key_sub": "#A89B82",
+        "mod_fg": "#D8BF88",
+        # 高定灯带式组合键反馈（流金待命 / 朱砂鎏金锁定）
+        "latch_mist": (224, 188, 108, 34),
+        "latch_rim": (236, 204, 126, 220),
+        "latch_bar": "#F0CF82",
+        "lock_mist": (217, 91, 78, 40),
+        "lock_rim": (234, 114, 96, 235),
+        "lock_bar": "#E86656",
+        "impact_glow": (246, 216, 138, 130),
+        "impact_ring": (246, 216, 138, 210),
+        "accent": "#F0CF82",
+        "seal": "#E86656",
+    },
+    "day": {
+        "bg_top": "#FDF7EF",
+        "bg_bot": "#FDF7EF",
+        "border": "#B58F44",
+        "border_hi": "#9E782E",
+        "border_alpha": 155,
+        "icon": "#5D4C35",
+        "icon_brand": "#A67E33",
+        "icon_hover": "#966D24",
+        "hover_pill": (181, 143, 68, 30),
+        "press_pill": (181, 143, 68, 56),
+        "shadow": (122, 106, 78, 61),
+        # 软键盘国潮底图素宣轻纱与哑光宣纸键帽
+        "kb_veil": (250, 245, 235, 148),
+        "key_fill": (255, 252, 246, 214),
+        "key_hover": (255, 249, 236, 236),
+        "key_press": (240, 231, 213, 242),
+        "key_rim": (176, 142, 74, 88),
+        "key_rim_hi": (166, 124, 43, 195),
+        "mod_fill": (243, 235, 220, 216),
+        "mod_hover": (236, 226, 206, 234),
+        "mod_rim": (176, 142, 74, 72),
+        "key_fg": "#2C2318",
+        "key_sub": "#8B7B62",
+        "mod_fg": "#6A5021",
+        "latch_mist": (184, 138, 46, 32),
+        "latch_rim": (176, 130, 38, 225),
+        "latch_bar": "#B58524",
+        "lock_mist": (186, 58, 46, 34),
+        "lock_rim": (186, 58, 46, 230),
+        "lock_bar": "#C23D30",
+        "impact_glow": (196, 148, 52, 110),
+        "impact_ring": (176, 130, 38, 195),
+        "accent": "#9E701C",
+        "seal": "#C23D30",
+    },
+}
+
+
+def read_hub_theme_and_mode() -> Tuple[str, str]:
+    mode = "night"
+    try:
+        if HUB_CFG.exists():
+            d = json.loads(HUB_CFG.read_text(encoding="utf-8"))
+            mode = str(d.get("appearance_mode", "night"))
+            if mode in ("day", "night"):
+                return mode, mode
+    except Exception:
+        pass
+    if mode == "follow":
+        try:
+            if AGY_CFG.exists():
+                ad = json.loads(AGY_CFG.read_text(encoding="utf-8"))
+                t = (ad.get("settings") or {}).get("theme", "night")
+                return ("day" if t == "day" else "night"), "follow"
+        except Exception:
+            pass
+    return "night", mode
+
+
+def load_bar_state() -> Dict:
+    st = {
+        "x": None,
+        "y": None,
+        "dock_edge": None,
+        "zh_mode": True,
+        "zh_punct": True,
+        "kb_sound": True,
+    }
+    try:
+        if BAR_CFG.exists():
+            d = json.loads(BAR_CFG.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                st.update(d)
+    except Exception:
+        pass
+    if st.get("dock_edge") == "bottom":
+        st["dock_edge"] = None
+    return st
+
+
+def save_bar_state(st: Dict) -> None:
+    try:
+        BAR_CFG.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+# ── 游戏级打击感哑光键帽（顿帧 Hitstop + 瞬态冲击波纹 + OutBack 回弹 + 高定底灯带） ──
+class TactileKeyCap(QWidget):
+    def __init__(
+        self,
+        main_lbl: str,
+        sub_lbl: str = "",
+        vk: int = 0,
+        mod_key: str = "",
+        is_func: bool = False,
+        is_enter: bool = False,
+        on_trigger: Optional[Callable[["TactileKeyCap"], None]] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.main_lbl = main_lbl
+        self.sub_lbl = sub_lbl
+        self.vk = vk
+        self.mod_key = mod_key
+        self.is_func = is_func
+        self.is_enter = is_enter
+        self._on_trigger = on_trigger
+        self._dn = "night"
+        self._hovered = False
+        self._pressed = False
+        self._shift_preview = False
+        self._mod_state = 0  # 0=off, 1=latched, 2=locked
+
+        # 游戏打击感状态（顿帧 + 弹簧回弹 + 冲击涟漪）
+        self._scale = 1.0
+        self._dy = 0.0
+        self._impact_t = 1.0  # 0.0=刚触发爆发, 1.0=已归于平静
+        self._hitstop_timer = QTimer(self)
+        self._hitstop_timer.setSingleShot(True)
+        self._hitstop_timer.setInterval(32)  # 32ms 物理顿帧
+        self._hitstop_timer.timeout.connect(self._start_rebound)
+
+        self._rebound_anim = QVariantAnimation(self)
+        self._rebound_anim.setDuration(155)
+        self._rebound_anim.setEasingCurve(QEasingCurve.Type.OutBack)
+        self._rebound_anim.valueChanged.connect(self._on_rebound_step)
+        self._rebound_anim.finished.connect(self._on_rebound_done)
+
+        self.setFixedHeight(40)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    def set_theme(self, dn: str) -> None:
+        self._dn = dn
+        self.update()
+
+    def set_shift_preview(self, active: bool) -> None:
+        if self._shift_preview != active:
+            self._shift_preview = active
+            self.update()
+
+    def set_mod_state(self, state: int) -> None:
+        if self._mod_state != state:
+            self._mod_state = state
+            self.update()
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        if self._pressed:
+            self._pressed = False
+            self._start_rebound()
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._hitstop_timer.stop()
+            self._rebound_anim.stop()
+            self._pressed = True
+            self._scale = 0.935
+            self._dy = 1.8
+            self._impact_t = 0.0
+            self.update()
+            event.accept()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            was_pressed = self._pressed
+            self._pressed = False
+            if was_pressed and self.rect().contains(event.position().toPoint()):
+                # 触发按键 + 32ms 物理顿帧（停留在最深压感帧一瞬间再弹性回弹）
+                self._impact_t = 0.0
+                self.update()
+                if self._on_trigger:
+                    self._on_trigger(self)
+                self._hitstop_timer.start()
+            else:
+                self._start_rebound()
+            event.accept()
+
+    def _start_rebound(self) -> None:
+        self._rebound_anim.stop()
+        self._rebound_anim.setStartValue(0.0)
+        self._rebound_anim.setEndValue(1.0)
+        self._rebound_anim.start()
+
+    def _on_rebound_step(self, val) -> None:
+        t = float(val)  # OutBack 会略微过冲到 ~1.08 再回落到 1.0
+        self._scale = 0.935 + 0.065 * t
+        self._dy = max(0.0, 1.8 * (1.0 - min(1.0, t)))
+        self._impact_t = max(0.0, min(1.0, t))
+        self.update()
+
+    def _on_rebound_done(self) -> None:
+        self._scale = 1.0
+        self._dy = 0.0
+        self._impact_t = 1.0
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        tk = THEME_TOKENS[self._dn]
+
+        w, h = float(self.width()), float(self.height())
+        cx, cy = w / 2.0, h / 2.0
+
+        # 应用物理缩放与压下位移（以键帽中心为锚点，弹性回弹极丝滑）
+        if abs(self._scale - 1.0) > 0.001 or self._dy > 0.01:
+            p.translate(cx, cy + self._dy)
+            p.scale(self._scale, self._scale)
+            p.translate(-cx, -cy)
+
+        rect = QRectF(0.75, 0.75, w - 1.5, h - 1.5)
+        r = 7.0
+
+        # 1. 哑光半透玄石/宣纸主体（透出底层国潮云纹，彻底告别硬塑料块）
+        if self._pressed:
+            bg = QColor(*tk["key_press"])
+        elif self._hovered:
+            bg = QColor(*(tk["mod_hover"] if self.is_func else tk["key_hover"]))
+        else:
+            bg = QColor(*(tk["mod_fill"] if self.is_func else tk["key_fill"]))
+
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bg)
+        p.drawRoundedRect(rect, r, r)
+
+        # 2. 组合键轻薄雾光叠层（克制透明，不糊成一团土块）
+        if self._mod_state == 1:
+            p.setBrush(QColor(*tk["latch_mist"]))
+            p.drawRoundedRect(rect, r, r)
+        elif self._mod_state == 2:
+            p.setBrush(QColor(*tk["lock_mist"]))
+            p.drawRoundedRect(rect, r, r)
+
+        # 3. 瞬态冲击金光与扩张波纹（Hitstop + Impact Flash & Ripple）
+        if self._impact_t < 0.99:
+            fade = max(0.0, 1.0 - self._impact_t)
+            p.save()
+            clip = QPainterPath()
+            clip.addRoundedRect(rect, r, r)
+            p.setClipPath(clip)
+
+            # 中心瞬态流金爆发光晕
+            glow_r = max(w, h) * (0.35 + 0.55 * self._impact_t)
+            rg = QRadialGradient(QPointF(cx, cy), glow_r)
+            gc = QColor(*tk["impact_glow"])
+            gc.setAlpha(int(gc.alpha() * (fade ** 1.35)))
+            rg.setColorAt(0.0, gc)
+            rg.setColorAt(1.0, QColor(gc.red(), gc.green(), gc.blue(), 0))
+            p.setBrush(rg)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawEllipse(QPointF(cx, cy), glow_r, glow_r)
+
+            # 极细冲击涟漪环
+            ring_r = 6.0 + max(w, h) * 0.52 * self._impact_t
+            rc = QColor(*tk["impact_ring"])
+            rc.setAlpha(int(rc.alpha() * fade))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(rc, 1.15))
+            p.drawEllipse(QPointF(cx, cy), ring_r, ring_r)
+            p.restore()
+
+        # 4. 极细流金/玄玉收边（金属切角质感）
+        if self._mod_state == 2:
+            rim = QColor(*tk["lock_rim"])
+            rim_w = 1.25
+        elif self._mod_state == 1:
+            rim = QColor(*tk["latch_rim"])
+            rim_w = 1.2
+        elif self._hovered or self._pressed or self.is_enter:
+            rim = QColor(*tk["key_rim_hi"])
+            rim_w = 1.05
+        else:
+            rim = QColor(*(tk["mod_rim"] if self.is_func else tk["key_rim"]))
+            rim_w = 0.85
+
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(rim, rim_w))
+        p.drawRoundedRect(rect, r, r)
+
+        # 5. 顶缘极细微光丝线（增强哑光石材微棱感）
+        if not self._pressed:
+            sheen = QColor(255, 255, 255, 22 if self._dn == "night" else 135)
+            p.setPen(QPen(sheen, 0.8))
+            p.drawLine(QPointF(rect.left() + r, rect.top() + 0.9), QPointF(rect.right() - r, rect.top() + 0.9))
+
+        # 6. 高定客制化底灯带（Underglow Indicator Bar，替代丑陋圆点与土色块）
+        if self._mod_state > 0:
+            bar_w = min(w - 14.0, 26.0 if self._mod_state == 2 else 16.0)
+            bar_h = 2.4 if self._mod_state == 2 else 2.0
+            bar_c = QColor(tk["lock_bar"] if self._mod_state == 2 else tk["latch_bar"])
+            bar_rect = QRectF(cx - bar_w / 2.0, rect.bottom() - bar_h - 3.0, bar_w, bar_h)
+            # 微薄灯晕
+            halo = QColor(bar_c)
+            halo.setAlpha(75)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(halo)
+            p.drawRoundedRect(bar_rect.adjusted(-2.5, -1.2, 2.5, 1.2), 2.0, 2.0)
+            # 实心细灯带
+            p.setBrush(bar_c)
+            p.drawRoundedRect(bar_rect, 1.2, 1.2)
+
+        # 7. 高对比丝印字符
+        if self._mod_state == 2:
+            fg_main = QColor(tk["lock_bar"])
+        elif self._mod_state == 1 or self.is_enter:
+            fg_main = QColor(tk["accent"])
+        else:
+            fg_main = QColor(tk["mod_fg"] if self.is_func else tk["key_fg"])
+        fg_sub = QColor(tk["key_sub"])
+
+        text_rect = rect.adjusted(0, 0, 0, -2.5 if self._mod_state > 0 else 0)
+        if self.sub_lbl:
+            f_sub = QFont("Microsoft YaHei UI", 8)
+            f_main = QFont("Microsoft YaHei UI", 10, QFont.Weight.DemiBold)
+            if self._shift_preview:
+                p.setFont(QFont("Microsoft YaHei UI", 9, QFont.Weight.DemiBold))
+                p.setPen(QColor(tk["accent"]))
+                p.drawText(text_rect.adjusted(5, 2, -4, -14), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, self.sub_lbl)
+                p.setFont(f_sub)
+                p.setPen(fg_sub)
+                p.drawText(text_rect.adjusted(4, 13, -5, -2), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom, self.main_lbl)
+            else:
+                p.setFont(f_sub)
+                p.setPen(fg_sub)
+                p.drawText(text_rect.adjusted(5, 2, -4, -14), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, self.sub_lbl)
+                p.setFont(f_main)
+                p.setPen(fg_main)
+                p.drawText(text_rect.adjusted(4, 11, -4, -3), Qt.AlignmentFlag.AlignCenter, self.main_lbl)
+        else:
+            lbl = self.main_lbl
+            if len(lbl) == 1 and lbl.isalpha():
+                lbl = lbl.upper() if self._shift_preview else lbl.lower()
+            pt = 11 if len(lbl) == 1 else (9 if len(lbl) <= 4 else 8)
+            f = QFont("Microsoft YaHei UI", pt, QFont.Weight.DemiBold if (len(lbl) <= 2 or self.is_enter) else QFont.Weight.Medium)
+            p.setFont(f)
+            p.setPen(fg_main)
+            p.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, lbl)
+
+
+# ── 65% 无铬极简国潮全键盘窗口（零顶栏废话、零叉号、国潮云纹底图缓存、按需懒加载） ──
+class XuanjinSoftKeyboard(QWidget):
+    def __init__(
+        self,
+        dn: str = "night",
+        sound_getter: Optional[Callable[[], bool]] = None,
+        on_toggle_sound: Optional[Callable[[], None]] = None,
+    ) -> None:
+        super().__init__(None)
+        self._dn = dn
+        self._sound_getter = sound_getter or (lambda: True)
+        self._on_toggle_sound = on_toggle_sound
+        self._drag_pos: Optional[QPoint] = None
+        self._bg_cache: Dict[tuple, QPixmap] = {}
+
+        self._mod_states: Dict[str, int] = {"ctrl": 0, "shift": 0, "alt": 0, "win": 0}
+        self._mod_last_click: Dict[str, float] = {}
+        self._caps_on = bool(user32.GetKeyState(0x14) & 1)
+        self._keys: List[TactileKeyCap] = []
+        self._mod_widgets: Dict[str, List[TactileKeyCap]] = {
+            "ctrl": [], "shift": [], "alt": [], "win": [], "caps": []
+        }
+
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        # 去掉顶栏后更紧凑纯粹：716 x 240
+        self.setFixedSize(716, 240)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(0)
+
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(4)
+        grid.setVerticalSpacing(4)
+        for c in range(64):
+            grid.setColumnStretch(c, 1)
+
+        rows = [
+            [
+                ("Esc", "", 0x1B, 4, "", True, False),
+                ("1", "!", 0x31, 4, "", False, False),
+                ("2", "@", 0x32, 4, "", False, False),
+                ("3", "#", 0x33, 4, "", False, False),
+                ("4", "$", 0x34, 4, "", False, False),
+                ("5", "%", 0x35, 4, "", False, False),
+                ("6", "^", 0x36, 4, "", False, False),
+                ("7", "&", 0x37, 4, "", False, False),
+                ("8", "*", 0x38, 4, "", False, False),
+                ("9", "(", 0x39, 4, "", False, False),
+                ("0", ")", 0x30, 4, "", False, False),
+                ("-", "_", 0xBD, 4, "", False, False),
+                ("=", "+", 0xBB, 4, "", False, False),
+                ("⌫", "", 0x08, 8, "", True, False),
+                ("Del", "", 0x2E, 4, "", True, False),
+            ],
+            [
+                ("Tab", "", 0x09, 6, "", True, False),
+                ("Q", "", 0x51, 4, "", False, False),
+                ("W", "", 0x57, 4, "", False, False),
+                ("E", "", 0x45, 4, "", False, False),
+                ("R", "", 0x52, 4, "", False, False),
+                ("T", "", 0x54, 4, "", False, False),
+                ("Y", "", 0x59, 4, "", False, False),
+                ("U", "", 0x55, 4, "", False, False),
+                ("I", "", 0x49, 4, "", False, False),
+                ("O", "", 0x4F, 4, "", False, False),
+                ("P", "", 0x50, 4, "", False, False),
+                ("[", "{", 0xDB, 4, "", False, False),
+                ("]", "}", 0xDD, 4, "", False, False),
+                ("\\", "|", 0xDC, 6, "", False, False),
+                ("Home", "", 0x24, 4, "", True, False),
+            ],
+            [
+                ("Caps", "", 0x14, 7, "caps", True, False),
+                ("A", "", 0x41, 4, "", False, False),
+                ("S", "", 0x53, 4, "", False, False),
+                ("D", "", 0x44, 4, "", False, False),
+                ("F", "", 0x46, 4, "", False, False),
+                ("G", "", 0x47, 4, "", False, False),
+                ("H", "", 0x48, 4, "", False, False),
+                ("J", "", 0x4A, 4, "", False, False),
+                ("K", "", 0x4B, 4, "", False, False),
+                ("L", "", 0x4C, 4, "", False, False),
+                (";", ":", 0xBA, 4, "", False, False),
+                ("'", '"', 0xDE, 4, "", False, False),
+                ("Enter", "", 0x0D, 9, "", True, True),
+                ("End", "", 0x23, 4, "", True, False),
+            ],
+            [
+                ("Shift", "", 0x10, 9, "shift", True, False),
+                ("Z", "", 0x5A, 4, "", False, False),
+                ("X", "", 0x58, 4, "", False, False),
+                ("C", "", 0x43, 4, "", False, False),
+                ("V", "", 0x56, 4, "", False, False),
+                ("B", "", 0x42, 4, "", False, False),
+                ("N", "", 0x4E, 4, "", False, False),
+                ("M", "", 0x4D, 4, "", False, False),
+                (",", "<", 0xBC, 4, "", False, False),
+                (".", ">", 0xBE, 4, "", False, False),
+                ("/", "?", 0xBF, 4, "", False, False),
+                ("Shift", "", 0x10, 7, "shift", True, False),
+                ("↑", "", 0x26, 4, "", True, False),
+                ("PgUp", "", 0x21, 4, "", True, False),
+            ],
+            [
+                ("Ctrl", "", 0x11, 5, "ctrl", True, False),
+                ("Win", "", 0x5B, 5, "win", True, False),
+                ("Alt", "", 0x12, 5, "alt", True, False),
+                ("空格", "", 0x20, 25, "", False, False),
+                ("Alt", "", 0x12, 4, "alt", True, False),
+                ("`", "~", 0xC0, 4, "", False, False),
+                ("Ctrl", "", 0x11, 4, "ctrl", True, False),
+                ("←", "", 0x25, 4, "", True, False),
+                ("↓", "", 0x28, 4, "", True, False),
+                ("→", "", 0x27, 4, "", True, False),
+            ],
+        ]
+
+        for r_idx, row in enumerate(rows):
+            col = 0
+            for main_lbl, sub_lbl, vk, span, mod_key, is_func, is_enter in row:
+                cap = TactileKeyCap(
+                    main_lbl=main_lbl,
+                    sub_lbl=sub_lbl,
+                    vk=vk,
+                    mod_key=mod_key,
+                    is_func=is_func,
+                    is_enter=is_enter,
+                    on_trigger=self._on_key_trigger,
+                    parent=self,
+                )
+                grid.addWidget(cap, r_idx, col, 1, span)
+                self._keys.append(cap)
+                if mod_key in self._mod_widgets:
+                    self._mod_widgets[mod_key].append(cap)
+                col += span
+
+        root.addLayout(grid)
+        self.apply_theme(dn)
+        self._sync_modifier_visuals()
+
+    def nativeEvent(self, eventType, message):
+        handled, res = handle_no_activate_native(eventType, message)
+        if handled:
+            return True, res
+        return super().nativeEvent(eventType, message)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        apply_no_activate_style(self)
+        self._caps_on = bool(user32.GetKeyState(0x14) & 1)
+        self._sync_modifier_visuals()
+
+    def apply_theme(self, dn: str) -> None:
+        self._dn = dn
+        for k in self._keys:
+            k.set_theme(dn)
+        self.update()
+
+    def _get_guochao_bg_pixmap(self) -> Optional[QPixmap]:
+        dpr = float(self.devicePixelRatioF())
+        bw = max(100, int(round((self.width() - 8) * dpr)))
+        bh = max(60, int(round((self.height() - 8) * dpr)))
+        key = (self._dn, bw, bh)
+        cached = self._bg_cache.get(key)
+        if cached is not None:
+            return cached
+        src_path = BG_DAY_PATH if self._dn == "day" else BG_NIGHT_PATH
+        if not src_path.exists():
+            return None
+        raw = QPixmap(str(src_path))
+        if raw.isNull():
+            return None
+        scaled = raw.scaled(
+            bw,
+            bh,
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        cx = max(0, (scaled.width() - bw) // 2)
+        cy = max(0, (scaled.height() - bh) // 2)
+        cropped = scaled.copy(cx, cy, bw, bh)
+        cropped.setDevicePixelRatio(dpr)
+        self._bg_cache[key] = cropped
+        return cropped
+
+    def _on_key_trigger(self, cap: TactileKeyCap) -> None:
+        if self._sound_getter():
+            play_key_sound(cap.is_func)
+
+        mk = cap.mod_key
+        if mk == "caps":
+            send_vk_tap(0x14)
+            self._caps_on = not self._caps_on
+            self._sync_modifier_visuals()
+            return
+
+        if mk in self._mod_states:
+            now = time.monotonic()
+            cur = self._mod_states[mk]
+            last = self._mod_last_click.get(mk, 0.0)
+            self._mod_last_click[mk] = now
+            if cur == 0:
+                self._mod_states[mk] = 1
+            elif cur == 1 and (now - last) < 0.42:
+                self._mod_states[mk] = 2
+            else:
+                self._mod_states[mk] = 0
+            self._sync_modifier_visuals()
+            return
+
+        active_mods = [m for m, st in self._mod_states.items() if st > 0]
+        send_vk_combo(cap.vk, active_mods)
+
+        changed = False
+        for m in list(self._mod_states.keys()):
+            if self._mod_states[m] == 1:
+                self._mod_states[m] = 0
+                changed = True
+        if changed:
+            self._sync_modifier_visuals()
+
+    def _sync_modifier_visuals(self) -> None:
+        for mk, st in self._mod_states.items():
+            for w in self._mod_widgets[mk]:
+                w.set_mod_state(st)
+        for w in self._mod_widgets["caps"]:
+            w.set_mod_state(2 if self._caps_on else 0)
+
+        for k in self._keys:
+            if k.sub_lbl:
+                k.set_shift_preview(self._mod_states["shift"] > 0)
+            elif len(k.main_lbl) == 1 and k.main_lbl.isalpha():
+                k.set_shift_preview((self._mod_states["shift"] > 0) ^ self._caps_on)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        tk = THEME_TOKENS[self._dn]
+        rect = QRectF(4.0, 4.0, self.width() - 8.0, self.height() - 8.0)
+
+        # 1. 克制底部投影
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(*tk["shadow"]))
+        p.drawRoundedRect(rect.translated(0.0, 2.5), 14.0, 14.0)
+
+        # 2. 国潮云纹贴图底板（高 DPI 预缓存，透出精致流金云韵）
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, 13.0, 13.0)
+        p.save()
+        p.setClipPath(clip)
+        grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+        grad.setColorAt(0.0, QColor(tk["bg_top"]))
+        grad.setColorAt(1.0, QColor(tk["bg_bot"]))
+        p.fillPath(clip, grad)
+
+        bg_pix = self._get_guochao_bg_pixmap()
+        if bg_pix is not None:
+            p.drawPixmap(rect.topLeft(), bg_pix)
+            # 轻薄护眼宣纱/墨纱，让云纹既华美又不抢字
+            p.fillPath(clip, QColor(*tk["kb_veil"]))
+        p.restore()
+
+        # 3. 1px 流金单层外框收边
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(tk["border"]), 1.05))
+        p.drawRoundedRect(rect, 13.0, 13.0)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        # 按住键盘外缘或键隙空白即可平滑拖动，右键可快速开关音效/隐藏
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+        elif event.button() == Qt.MouseButton.RightButton:
+            menu = QMenu(self)
+            tk = THEME_TOKENS[self._dn]
+            menu.setStyleSheet(
+                f"QMenu {{ background: {tk['bg_top']}; color: {tk['key_fg']}; border: 1px solid {tk['border']}; "
+                f"border-radius: 8px; padding: 4px; font-family: 'Microsoft YaHei UI'; font-size: 12px; }}"
+                f"QMenu::item {{ padding: 6px 16px; border-radius: 5px; }}"
+                f"QMenu::item:selected {{ background: {tk['bg_bot']}; color: {tk['accent']}; }}"
+            )
+            snd_on = self._sound_getter()
+            act_snd = QAction("关闭按键音效" if snd_on else "开启按键音效", menu)
+            if self._on_toggle_sound:
+                act_snd.triggered.connect(self._on_toggle_sound)
+            menu.addAction(act_snd)
+
+            act_hide = QAction("收起软键盘", menu)
+            act_hide.triggered.connect(self.hide)
+            menu.addAction(act_hide)
+            menu.exec(event.globalPosition().toPoint())
+            event.accept()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._drag_pos is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            tgt = event.globalPosition().toPoint() - self._drag_pos
+            scr = QApplication.screenAt(event.globalPosition().toPoint()) or QApplication.primaryScreen()
+            if scr:
+                av = scr.availableGeometry()
+                nx = max(av.left(), min(tgt.x(), av.right() - self.width()))
+                ny = max(av.top(), min(tgt.y(), av.bottom() - self.height() - 4))
+                self.move(nx, ny)
+            event.accept()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        self._drag_pos = None
+
+
+class _SvgMiniWidget(QWidget):
+    def __init__(self, svg_name: str, size: int = 18, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._svg_name = svg_name
+        self._color = "#E6CD96"
+        self.setFixedSize(size, size)
+
+    def set_color(self, color: str) -> None:
+        self._color = color
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        draw_rime_svg(p, self._svg_name, QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0), self._color)
+
+
+class _SvgActionBtn(QWidget):
+    def __init__(
+        self,
+        svg_name: str,
+        tooltip: str,
+        on_click: Optional[Callable[[], None]] = None,
+        parent: Optional[QWidget] = None,
+        icon_size: int = 17,
+    ) -> None:
+        super().__init__(parent)
+        self._svg_name = svg_name
+        self._on_click = on_click
+        self._icon_size = icon_size
+        self._dn = "night"
+        self._hovered = False
+        self._pressed = False
+        self.setToolTip(tooltip)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    def set_svg(self, svg_name: str) -> None:
+        if self._svg_name != svg_name:
+            self._svg_name = svg_name
+            self.update()
+
+    def set_theme(self, dn: str) -> None:
+        self._dn = dn
+        self.update()
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self._pressed = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+            self.update()
+            event.accept()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            was = self._pressed
+            self._pressed = False
+            self.update()
+            if was and self.rect().contains(event.position().toPoint()) and self._on_click:
+                self._on_click()
+            event.accept()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        tk = THEME_TOKENS[self._dn]
+        if self._pressed:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(*tk["press_pill"]))
+            p.drawRoundedRect(QRectF(1.0, 2.0, self.width() - 2.0, self.height() - 4.0), 8.0, 8.0)
+        elif self._hovered:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(*tk["hover_pill"]))
+            p.drawRoundedRect(QRectF(1.0, 2.0, self.width() - 2.0, self.height() - 4.0), 8.0, 8.0)
+
+        col = tk["icon_hover"] if (self._hovered or self._pressed) else tk["icon"]
+        s = float(self._icon_size)
+        x = (self.width() - s) / 2.0
+        y = (self.height() - s) / 2.0 + (0.6 if self._pressed else 0.0)
+        draw_rime_svg(p, self._svg_name, QRectF(x, y, s, s), col)
+
+
+# ── 素玄桌面悬浮状态栏 ───────────────────────────────────────────────────────
+class XuanjinFloatingBar(QWidget):
+    def __init__(self) -> None:
+        super().__init__(None)
+        self._st = load_bar_state()
+        self._dn, self._appearance_mode = read_hub_theme_and_mode()
+        self._kb: Optional[XuanjinSoftKeyboard] = None
+
+        self._dock_side: Optional[str] = self._st.get("dock_edge")
+        self._is_docked: bool = False
+        self._temp_expanded_side: Optional[str] = None
+        self._hovered: bool = False
+        self._pressed: bool = False
+        self._moved_far: bool = False
+        self._drag_origin: Optional[QPoint] = None
+        self._press_global: Optional[QPoint] = None
+        self._dock_start_pos: Optional[QPoint] = None
+        self._dock_pull_px: float = 0.0
+        self._dock_dragging_axis: bool = False
+        self._pop_scale: float = 1.0
+
+        self._fuse_from_pos: Optional[QPoint] = None
+        self._fuse_to_pos: Optional[QPoint] = None
+        self._fuse_side: Optional[str] = None
+        self._fuse_anim = QVariantAnimation(self)
+        self._fuse_anim.setDuration(190)
+        self._fuse_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._fuse_anim.valueChanged.connect(self._on_fuse_step)
+        self._fuse_anim.finished.connect(self._on_fuse_done)
+
+        self._pop_anim = QVariantAnimation(self)
+        self._pop_anim.setDuration(175)
+        self._pop_anim.setEasingCurve(QEasingCurve.Type.OutBack)
+        self._pop_anim.valueChanged.connect(self._on_pop_step)
+        self._pop_anim.finished.connect(self._on_pop_done)
+
+        self._recollapse_timer = QTimer(self)
+        self._recollapse_timer.setSingleShot(True)
+        self._recollapse_timer.setInterval(900)
+        self._recollapse_timer.timeout.connect(self._on_recollapse_timeout)
+
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+        self._bar_inner = QWidget(self)
+        self._bar_inner.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        lay = QHBoxLayout(self._bar_inner)
+        lay.setContentsMargins(7, 3, 7, 3)
+        lay.setSpacing(3)
+
+        self._logo_handle = _SvgMiniWidget("wolf_brush", 19, self._bar_inner)
+        self._logo_handle.setToolTip("按住拖动（拖至上/左/右边缘自动贴边）")
+        self._logo_handle.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._logo_wrap = QWidget(self._bar_inner)
+        self._logo_wrap.setFixedSize(32, 30)
+        self._logo_wrap.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        lw = QHBoxLayout(self._logo_wrap)
+        lw.setContentsMargins(0, 0, 0, 0)
+        lw.addWidget(self._logo_handle, 0, Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(self._logo_wrap)
+
+        self._btn_lang = _SvgActionBtn(
+            "lang_zh" if self._st.get("zh_mode", True) else "lang_en",
+            "切换中英文（Shift）",
+            self._toggle_lang,
+            self._bar_inner,
+            icon_size=18,
+        )
+        self._btn_lang.setFixedSize(36, 30)
+        lay.addWidget(self._btn_lang)
+
+        self._btn_punct = _SvgActionBtn(
+            "punct_zh" if self._st.get("zh_punct", True) else "punct_en",
+            "切换中英文标点（Ctrl+.）",
+            self._toggle_punct,
+            self._bar_inner,
+            icon_size=18,
+        )
+        self._btn_punct.setFixedSize(36, 30)
+        lay.addWidget(self._btn_punct)
+
+        self._btn_kb = _SvgActionBtn(
+            "soft_keyboard",
+            "打开/隐藏 65% 素玄全键盘",
+            self.toggle_keyboard,
+            self._bar_inner,
+            icon_size=18,
+        )
+        self._btn_kb.setFixedSize(36, 30)
+        lay.addWidget(self._btn_kb)
+
+        self._btn_hub = _SvgActionBtn(
+            "sliders",
+            "打开小狼毫输入法中枢",
+            self._open_hub,
+            self._bar_inner,
+            icon_size=17,
+        )
+        self._btn_hub.setFixedSize(36, 30)
+        lay.addWidget(self._btn_hub)
+
+        self._apply_theme_all()
+        self._restore_initial_geometry()
+        self._setup_realtime_sync()
+
+    def _setup_realtime_sync(self) -> None:
+        self._udp = QUdpSocket(self)
+        self._udp.bind(QHostAddress.SpecialAddress.LocalHost, BAR_SYNC_PORT, QUdpSocket.BindFlag.ShareAddress)
+        self._udp.readyRead.connect(self._on_udp_ready)
+
+        self._watcher = QFileSystemWatcher(self)
+        self._watcher.fileChanged.connect(self._on_watched_file_changed)
+        self._watcher.directoryChanged.connect(self._on_watched_dir_changed)
+        self._refresh_watched_paths()
+
+    def _refresh_watched_paths(self) -> None:
+        if RIME_DIR.exists() and str(RIME_DIR) not in self._watcher.directories():
+            self._watcher.addPath(str(RIME_DIR))
+        if HUB_CFG.exists() and str(HUB_CFG) not in self._watcher.files():
+            self._watcher.addPath(str(HUB_CFG))
+        agy_str = str(AGY_CFG)
+        if self._appearance_mode == "follow":
+            if AGY_CFG.exists() and agy_str not in self._watcher.files():
+                self._watcher.addPath(agy_str)
+        else:
+            if agy_str in self._watcher.files():
+                self._watcher.removePath(agy_str)
+
+    def _on_udp_ready(self) -> None:
+        while self._udp.hasPendingDatagrams():
+            data, _, _ = self._udp.readDatagram(256)
+            msg = bytes(data).decode("utf-8", errors="ignore").strip()
+            if msg.startswith("theme:"):
+                parts = msg.split(":")
+                if len(parts) >= 3:
+                    dn, mode = parts[1], parts[2]
+                    if dn in ("day", "night"):
+                        self._appearance_mode = mode
+                        self._refresh_watched_paths()
+                        if dn != self._dn:
+                            self._dn = dn
+                            self._apply_theme_all()
+            elif msg == "open_kb":
+                self.show_keyboard()
+
+    def _on_watched_file_changed(self, path: str) -> None:
+        QTimer.singleShot(40, self._sync_theme_from_disk)
+
+    def _on_watched_dir_changed(self, path: str) -> None:
+        if KB_SIGNAL_FILE.exists():
+            try:
+                KB_SIGNAL_FILE.unlink()
+            except Exception:
+                pass
+            self.show_keyboard()
+        QTimer.singleShot(40, self._sync_theme_from_disk)
+
+    def _sync_theme_from_disk(self) -> None:
+        dn, mode = read_hub_theme_and_mode()
+        self._appearance_mode = mode
+        self._refresh_watched_paths()
+        if dn != self._dn:
+            self._dn = dn
+            self._apply_theme_all()
+            # 当中枢关闭且处于「跟随启动台」时，后台自动同步小狼毫候选框皮肤，彻底杜绝候选框变色失步
+            if mode == "follow":
+                hub_py = RIME_DIR / "rime_hub.py"
+                if hub_py.exists():
+                    exe = str(PYTHONW_EXE if PYTHONW_EXE.exists() else sys.executable)
+                    subprocess.Popen([exe, str(hub_py), "--sync-theme"], cwd=str(RIME_DIR), close_fds=True)
+
+    def _apply_theme_all(self) -> None:
+        tk = THEME_TOKENS[self._dn]
+        self._logo_handle.set_color(tk.get("icon_brand", tk["icon"]))
+        for btn in (self._btn_lang, self._btn_punct, self._btn_kb, self._btn_hub):
+            btn.set_theme(self._dn)
+        _send_kb_udp(f"theme:{self._dn}")
+        self.update()
+
+    def _restore_initial_geometry(self) -> None:
+        scr = QApplication.primaryScreen()
+        av = scr.availableGeometry() if scr else QRectF(0, 0, 1920, 1040).toRect()
+        if self._dock_side in ("left", "right", "top"):
+            self._enter_docked(self._dock_side, anchor_x=self._st.get("x"), anchor_y=self._st.get("y"), persist=False)
+        else:
+            win_w = BAR_BODY_W + BAR_SHADOW_PAD * 2
+            win_h = BAR_BODY_H + BAR_SHADOW_PAD * 2
+            self._is_docked = False
+            self.setFixedSize(win_w, win_h)
+            self._bar_inner.setGeometry(BAR_SHADOW_PAD, BAR_SHADOW_PAD, BAR_BODY_W, BAR_BODY_H)
+            self._bar_inner.show()
+            x = self._st.get("x")
+            y = self._st.get("y")
+            if x is None or y is None:
+                x = av.right() - win_w - 28
+                y = av.bottom() - win_h - 48
+            self._move_clamped(int(x), int(y))
+
+    def _move_clamped(self, x: int, y: int) -> None:
+        scr = QApplication.screenAt(QPoint(x + self.width() // 2, y + self.height() // 2)) or QApplication.primaryScreen()
+        if not scr:
+            self.move(x, y)
+            return
+        av = scr.availableGeometry()
+        nx = max(av.left() - BAR_SHADOW_PAD, min(x, av.right() - self.width() + BAR_SHADOW_PAD))
+        ny = max(av.top() - BAR_SHADOW_PAD, min(y, av.bottom() - self.height() - 8))
+        self.move(nx, ny)
+
+    def _detect_edge_side(self) -> Optional[str]:
+        scr = QApplication.screenAt(self.geometry().center()) or QApplication.primaryScreen()
+        if not scr:
+            return None
+        av = scr.availableGeometry()
+        dist_left = (self.x() + BAR_SHADOW_PAD) - av.left()
+        dist_right = av.right() - (self.x() + self.width() - BAR_SHADOW_PAD)
+        dist_top = (self.y() + BAR_SHADOW_PAD) - av.top()
+        if dist_left <= EDGE_SNAP_THRESHOLD:
+            return "left"
+        if dist_right <= EDGE_SNAP_THRESHOLD:
+            return "right"
+        if dist_top <= EDGE_SNAP_THRESHOLD:
+            return "top"
+        return None
+
+    def _on_fuse_step(self, val) -> None:
+        t = max(0.0, min(1.0, float(val)))
+        if self._fuse_from_pos is not None and self._fuse_to_pos is not None:
+            nx = int(round(self._fuse_from_pos.x() + (self._fuse_to_pos.x() - self._fuse_from_pos.x()) * t))
+            ny = int(round(self._fuse_from_pos.y() + (self._fuse_to_pos.y() - self._fuse_from_pos.y()) * t))
+            self.move(nx, ny)
+        self._pop_scale = 1.0 - 0.14 * t
+        self.update()
+
+    def _on_fuse_done(self) -> None:
+        self._pop_scale = 1.0
+        side = self._fuse_side
+        self._fuse_from_pos = None
+        self._fuse_to_pos = None
+        self._fuse_side = None
+        if side and not self._is_docked and not self._pressed:
+            self._enter_docked(side, anchor_x=self.geometry().center().x(), anchor_y=self.geometry().center().y(), persist=True)
+
+    def _on_pop_step(self, val) -> None:
+        self._pop_scale = float(val)
+        self.update()
+
+    def _on_pop_done(self) -> None:
+        self._pop_scale = 1.0
+        self.update()
+
+    def _start_fuse_to_dock(self, side: str) -> None:
+        scr = QApplication.screenAt(self.geometry().center()) or QApplication.primaryScreen()
+        if not scr:
+            self._enter_docked(side, persist=True)
+            return
+        av = scr.availableGeometry()
+        cx, cy = self.geometry().center().x(), self.geometry().center().y()
+        if side == "left":
+            to_x = av.left() - int(self.width() * 0.25)
+            to_y = max(av.top(), min(cy - self.height() // 2, av.bottom() - self.height() - 8))
+        elif side == "right":
+            to_x = av.right() - int(self.width() * 0.75)
+            to_y = max(av.top(), min(cy - self.height() // 2, av.bottom() - self.height() - 8))
+        else:
+            to_x = max(av.left(), min(cx - self.width() // 2, av.right() - self.width()))
+            to_y = av.top() - int(self.height() * 0.25)
+        self._pop_anim.stop()
+        self._fuse_anim.stop()
+        self._fuse_from_pos = self.pos()
+        self._fuse_to_pos = QPoint(to_x, to_y)
+        self._fuse_side = side
+        self._fuse_anim.setStartValue(0.0)
+        self._fuse_anim.setEndValue(1.0)
+        self._fuse_anim.start()
+
+    def _enter_docked(
+        self,
+        side: str,
+        anchor_x: Optional[int] = None,
+        anchor_y: Optional[int] = None,
+        persist: bool = True,
+    ) -> None:
+        self._recollapse_timer.stop()
+        scr = QApplication.screenAt(self.geometry().center()) or QApplication.primaryScreen()
+        av = scr.availableGeometry() if scr else QRectF(0, 0, 1920, 1040).toRect()
+
+        self._dock_side = side
+        self._is_docked = True
+        self._temp_expanded_side = None
+        self._dock_pull_px = 0.0
+        self._dock_dragging_axis = False
+        self._pop_scale = 1.0
+        self._bar_inner.hide()
+
+        if side in ("left", "right"):
+            win_w = SIDE_TAB_W + SIDE_PAD
+            win_h = SIDE_TAB_H + SIDE_V_PAD * 2
+            self.setFixedSize(win_w, win_h)
+            nx = av.x() if side == "left" else (av.x() + av.width() - win_w)
+            cy = anchor_y if anchor_y is not None else (av.y() + int(av.height() * 0.56))
+            ny = max(av.top() + 8, min(int(cy) - win_h // 2, av.bottom() - win_h - 12))
+            self.move(nx, ny)
+        else:
+            win_w = TOP_TAB_W + TOP_H_PAD * 2
+            win_h = TOP_TAB_H + TOP_V_PAD
+            self.setFixedSize(win_w, win_h)
+            cx = anchor_x if anchor_x is not None else (av.x() + av.width() // 2)
+            nx = max(av.left() + 8, min(int(cx) - win_w // 2, av.right() - win_w - 8))
+            self.move(nx, av.y())
+
+        if persist:
+            self._st["dock_edge"] = side
+            self._st["x"] = self.geometry().center().x()
+            self._st["y"] = self.geometry().center().y()
+            save_bar_state(self._st)
+        self.update()
+
+    def _expand_from_dock(self, temporary: bool, cursor_global: Optional[QPoint] = None) -> None:
+        self._recollapse_timer.stop()
+        prev_side = self._dock_side or "right"
+        cx, cy = self.geometry().center().x(), self.geometry().center().y()
+        scr = QApplication.screenAt(cursor_global or self.geometry().center()) or QApplication.primaryScreen()
+        av = scr.availableGeometry() if scr else None
+
+        self._is_docked = False
+        self._dock_pull_px = 0.0
+        self._dock_dragging_axis = False
+        if temporary:
+            self._temp_expanded_side = prev_side
+        else:
+            self._temp_expanded_side = None
+            self._dock_side = None
+
+        win_w = BAR_BODY_W + BAR_SHADOW_PAD * 2
+        win_h = BAR_BODY_H + BAR_SHADOW_PAD * 2
+        self.setFixedSize(win_w, win_h)
+        self._bar_inner.setGeometry(BAR_SHADOW_PAD, BAR_SHADOW_PAD, BAR_BODY_W, BAR_BODY_H)
+        self._bar_inner.show()
+
+        if cursor_global is not None:
+            bx = cursor_global.x() - win_w // 2
+            by = cursor_global.y() - win_h // 2
+            self._move_clamped(bx, by)
+            self._drag_origin = QPoint(win_w // 2, win_h // 2)
+            self._moved_far = True
+        elif av is not None:
+            if prev_side == "left":
+                bx = av.left() + 6
+                by = cy - win_h // 2
+            elif prev_side == "right":
+                bx = av.right() - win_w - 6
+                by = cy - win_h // 2
+            else:
+                bx = cx - win_w // 2
+                by = av.top() + 6
+            self._move_clamped(bx, by)
+
+        if not temporary:
+            self._st["dock_edge"] = None
+            self._st["x"] = self.x()
+            self._st["y"] = self.y()
+            save_bar_state(self._st)
+
+        self._fuse_anim.stop()
+        self._pop_anim.stop()
+        self._pop_scale = 0.84
+        self._pop_anim.setStartValue(0.84)
+        self._pop_anim.setEndValue(1.0)
+        self._pop_anim.start()
+        self.update()
+
+    def _on_recollapse_timeout(self) -> None:
+        if self._temp_expanded_side and not self._is_docked and not self._pressed:
+            if not self.frameGeometry().contains(QCursor.pos()):
+                self._start_fuse_to_dock(self._temp_expanded_side)
+
+    def _toggle_lang(self) -> None:
+        send_vk_tap(0x10)
+        self._st["zh_mode"] = not self._st.get("zh_mode", True)
+        self._btn_lang.set_svg("lang_zh" if self._st["zh_mode"] else "lang_en")
+        save_bar_state(self._st)
+
+    def _toggle_punct(self) -> None:
+        send_vk_combo(0xBE, ["ctrl"])
+        self._st["zh_punct"] = not self._st.get("zh_punct", True)
+        self._btn_punct.set_svg("punct_zh" if self._st["zh_punct"] else "punct_en")
+        save_bar_state(self._st)
+
+    def _toggle_kb_sound(self) -> None:
+        self._st["kb_sound"] = not bool(self._st.get("kb_sound", True))
+        save_bar_state(self._st)
+        _send_kb_udp("sound:1" if self._st["kb_sound"] else "sound:0")
+
+    def _ensure_kb(self) -> XuanjinSoftKeyboard:
+        if self._kb is None:
+            self._kb = XuanjinSoftKeyboard(
+                self._dn,
+                sound_getter=lambda: bool(self._st.get("kb_sound", True)),
+                on_toggle_sound=self._toggle_kb_sound,
+            )
+        return self._kb
+
+    def show_keyboard(self) -> None:
+        if _is_kb_web_running():
+            _send_kb_udp("show")
+        elif KB_WEB_SCRIPT.exists():
+            exe = str(PYTHONW_EXE if PYTHONW_EXE.exists() else sys.executable)
+            subprocess.Popen([exe, str(KB_WEB_SCRIPT), "--show"], cwd=str(RIME_DIR), close_fds=True)
+
+    def toggle_keyboard(self) -> None:
+        if _is_kb_web_running():
+            _send_kb_udp("toggle")
+        elif KB_WEB_SCRIPT.exists():
+            exe = str(PYTHONW_EXE if PYTHONW_EXE.exists() else sys.executable)
+            subprocess.Popen([exe, str(KB_WEB_SCRIPT)], cwd=str(RIME_DIR), close_fds=True)
+
+    def _open_hub(self) -> None:
+        if HUB_VBS.exists():
+            subprocess.Popen(["wscript.exe", str(HUB_VBS)], close_fds=True)
+
+    def nativeEvent(self, eventType, message):
+        handled, res = handle_no_activate_native(eventType, message)
+        if handled:
+            return True, res
+        return super().nativeEvent(eventType, message)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        apply_no_activate_style(self)
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self._recollapse_timer.stop()
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        if self._temp_expanded_side and not self._is_docked and not self._pressed:
+            self._recollapse_timer.start()
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            if self._fuse_anim.state() == QVariantAnimation.State.Running:
+                self._fuse_anim.stop()
+                self._pop_scale = 1.0
+                self._fuse_side = None
+            self._pressed = True
+            self._moved_far = False
+            self._dock_pull_px = 0.0
+            self._dock_dragging_axis = False
+            self._press_global = event.globalPosition().toPoint()
+            self._dock_start_pos = self.pos()
+            self._drag_origin = self._press_global - self.frameGeometry().topLeft()
+            self.update()
+            event.accept()
+        elif event.button() == Qt.MouseButton.RightButton:
+            self._show_context_menu(event.globalPosition().toPoint())
+            event.accept()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._drag_origin is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            cur = event.globalPosition().toPoint()
+            if self._press_global is not None and (cur - self._press_global).manhattanLength() >= 6:
+                self._moved_far = True
+
+            if self._is_docked and self._dock_side in ("left", "right", "top") and self._press_global is not None and self._dock_start_pos is not None:
+                dx = cur.x() - self._press_global.x()
+                dy = cur.y() - self._press_global.y()
+                if self._dock_side == "left":
+                    inward = dx
+                elif self._dock_side == "right":
+                    inward = -dx
+                else:
+                    inward = dy
+
+                if inward >= DETACH_PULL_THRESHOLD:
+                    self._expand_from_dock(temporary=False, cursor_global=cur)
+                else:
+                    scr = QApplication.screenAt(cur) or QApplication.primaryScreen()
+                    if scr and self._moved_far:
+                        av = scr.availableGeometry()
+                        self._dock_dragging_axis = True
+                        if self._dock_side in ("left", "right"):
+                            nx = av.x() if self._dock_side == "left" else (av.x() + av.width() - self.width())
+                            ny = max(av.top() + 8, min(self._dock_start_pos.y() + dy, av.bottom() - self.height() - 12))
+                            self.move(nx, ny)
+                        else:
+                            nx = max(av.left() + 8, min(self._dock_start_pos.x() + dx, av.right() - self.width() - 8))
+                            self.move(nx, av.y())
+                    if inward > 4:
+                        self._dock_pull_px = 10.5 * (1.0 - math.exp(-(inward - 4.0) / 14.0))
+                    else:
+                        self._dock_pull_px = 0.0
+                    self.update()
+            elif self._moved_far:
+                self._temp_expanded_side = None
+                tgt = cur - self._drag_origin
+                self._move_clamped(tgt.x(), tgt.y())
+            event.accept()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = False
+            was_drag = self._moved_far
+            self._drag_origin = None
+            self._press_global = None
+            self._dock_start_pos = None
+            self._moved_far = False
+
+            if self._is_docked:
+                self._dock_pull_px = 0.0
+                self._dock_dragging_axis = False
+                self.update()
+                if was_drag:
+                    self._st["dock_edge"] = self._dock_side
+                    self._st["x"] = self.geometry().center().x()
+                    self._st["y"] = self.geometry().center().y()
+                    save_bar_state(self._st)
+                else:
+                    self._expand_from_dock(temporary=True)
+            else:
+                self.update()
+                if was_drag:
+                    side = self._detect_edge_side()
+                    if side:
+                        self._start_fuse_to_dock(side)
+                    else:
+                        self._dock_side = None
+                        self._st["dock_edge"] = None
+                        self._st["x"] = self.x()
+                        self._st["y"] = self.y()
+                        save_bar_state(self._st)
+            event.accept()
+
+    def _show_context_menu(self, gpos: QPoint) -> None:
+        menu = QMenu(self)
+        tk = THEME_TOKENS[self._dn]
+        menu.setStyleSheet(
+            f"QMenu {{ background: {tk['bg_top']}; color: {tk['key_fg']}; border: 1px solid {tk['border']}; "
+            f"border-radius: 8px; padding: 4px; font-family: 'Microsoft YaHei UI'; font-size: 12px; }}"
+            f"QMenu::item {{ padding: 6px 16px; border-radius: 5px; }}"
+            f"QMenu::item:selected {{ background: {tk['bg_bot']}; color: {tk['accent']}; }}"
+        )
+        act_kb = QAction("打开 / 收起 65% 软键盘", menu)
+        act_kb.triggered.connect(self.toggle_keyboard)
+        menu.addAction(act_kb)
+
+        snd_on = bool(self._st.get("kb_sound", True))
+        act_snd = QAction("软键盘按键音效：已开启" if snd_on else "软键盘按键音效：已关闭", menu)
+        act_snd.triggered.connect(self._toggle_kb_sound)
+        menu.addAction(act_snd)
+
+        act_hub = QAction("打开小狼毫输入法中枢", menu)
+        act_hub.triggered.connect(self._open_hub)
+        menu.addAction(act_hub)
+
+        if self._is_docked:
+            act_undock = QAction("脱离贴边（自由悬浮）", menu)
+            act_undock.triggered.connect(lambda: self._expand_from_dock(temporary=False))
+            menu.addAction(act_undock)
+        else:
+            act_dock_r = QAction("靠右贴边收起", menu)
+            act_dock_r.triggered.connect(lambda: self._start_fuse_to_dock("right"))
+            menu.addAction(act_dock_r)
+
+        menu.addSeparator()
+        act_quit = QAction("退出悬浮状态栏", menu)
+        act_quit.triggered.connect(lambda: (_send_kb_udp("quit"), QApplication.quit()))
+        menu.addAction(act_quit)
+        menu.exec(gpos)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        tk = THEME_TOKENS[self._dn]
+
+        if self._is_docked and self._dock_side in ("left", "right"):
+            self._paint_side_island(p, tk, self._dock_side)
+            return
+        if self._is_docked and self._dock_side == "top":
+            self._paint_top_island(p, tk)
+            return
+
+        if abs(self._pop_scale - 1.0) > 0.004:
+            cx, cy = self.width() / 2.0, self.height() / 2.0
+            p.translate(cx, cy)
+            p.scale(self._pop_scale, self._pop_scale)
+            p.translate(-cx, -cy)
+
+        rect = QRectF(BAR_SHADOW_PAD, BAR_SHADOW_PAD, BAR_BODY_W, BAR_BODY_H)
+        r = BAR_RADIUS
+        fill_path = QPainterPath()
+        fill_path.addRoundedRect(rect, r, r)
+
+        # 1. 与 AGY 启动台顶部灵动岛 100% 一致的 subtracted 硬朗微浮投影
+        sh_fill = QPainterPath()
+        sh_fill.addRoundedRect(rect.translated(1.4, 2.0), r, r)
+        p.fillPath(sh_fill.subtracted(fill_path), QColor(*tk["shadow"]))
+
+        # 2. 100% 复用顶部灵动岛同源「素玄丝缎 + 左主右辅描金云 + 右上洒金」离屏缓存底图
+        scene_pix = get_island_scene_pixmap(BAR_BODY_W, BAR_BODY_H, self._dn, variant="strip")
+        p.save()
+        p.setClipPath(fill_path)
+        if scene_pix is not None:
+            p.drawPixmap(rect, scene_pix, QRectF(scene_pix.rect()))
+        else:
+            p.fillPath(fill_path, QColor(tk["bg_top"]))
+        p.restore()
+
+        # 3. 0.95px 顶部灵动岛同源流金细描边（玄 alpha 130 / 素 alpha 155）
+        bd_c = QColor(tk["border_hi"] if self._hovered else tk["border"])
+        bd_c.setAlpha(210 if self._hovered else int(tk.get("border_alpha", 140)))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(bd_c, 0.95, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.drawPath(fill_path)
+
+    def _paint_side_island(self, p: QPainter, tk: Dict, side: str) -> None:
+        pull = max(0.0, min(11.0, float(self._dock_pull_px)))
+        pull_ratio = pull / 10.0
+        v_stretch = 2.5 if self._dock_dragging_axis else 0.0
+        body_w = float(SIDE_TAB_W) + pull
+        body_h = float(SIDE_TAB_H) + v_stretch
+        card_x = 0.0 if side == "left" else (float(self.width()) - body_w)
+        card_y = (float(self.height()) - body_h) / 2.0
+        card_rect = QRectF(card_x, card_y, body_w, body_h)
+        fill_path, stroke_path = build_side_island_paths(card_rect, side=side, radius=SIDE_CORNER_R, ear_r=SIDE_EAR_R)
+
+        sh_dx = 1.2 if side == "left" else -1.2
+        sh_fill = fill_path.translated(sh_dx, 1.8)
+        p.save()
+        p.setClipRect(QRectF(0.0, 0.0, float(self.width()), float(self.height())))
+        p.fillPath(sh_fill.subtracted(fill_path), QColor(*tk["shadow"]))
+        p.restore()
+
+        # 100% 复用 AGY 启动台侧边灵动岛同源丝缎微云纹底图
+        bounds = fill_path.boundingRect()
+        scene_pix = get_island_scene_pixmap(
+            int(round(bounds.width())),
+            int(round(bounds.height())),
+            self._dn,
+            variant="side_left" if side == "left" else "side_right",
+        )
+        p.save()
+        p.setClipPath(fill_path)
+        if scene_pix is not None:
+            p.drawPixmap(bounds, scene_pix, QRectF(scene_pix.rect()))
+        else:
+            p.fillPath(fill_path, QColor(tk["bg_top"]))
+        p.restore()
+
+        if self._dock_dragging_axis or pull_ratio > 0.05:
+            edge_x = card_rect.left() + 1.4 if side == "left" else card_rect.right() - 1.4
+            rail_c = QColor(tk["border_hi"])
+            rail_c.setAlpha(int(min(190, (80 if self._dock_dragging_axis else 0) + pull_ratio * 115)))
+            p.setPen(QPen(rail_c, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(QPointF(edge_x, card_rect.top() + 10.0), QPointF(edge_x, card_rect.bottom() - 10.0))
+
+        bd_c = QColor(tk["border_hi"] if (self._hovered or self._dock_dragging_axis or pull_ratio > 0.3) else tk["border"])
+        bd_c.setAlpha(215 if (self._hovered or pull_ratio > 0.2) else int(tk.get("border_alpha", 140)))
+        p.setPen(QPen(bd_c, 0.95 + (0.25 if pull_ratio > 0.3 else 0.0), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(stroke_path)
+
+        # 居中绘制官方原版小狼毫徽标（流金品牌色着色）+ 上下极克制流金微点呼应竖向耳标体量
+        cx = card_rect.center().x() + (-0.5 if side == "left" else 0.5)
+        cy = card_rect.center().y()
+        icon_col = tk["icon_hover"] if self._hovered else tk.get("icon_brand", tk["icon"])
+        s = 22.0
+        draw_rime_svg(p, "wolf_seal_vert", QRectF(cx - s / 2.0, cy - s / 2.0, s, s), icon_col)
+
+        tick_c = QColor(icon_col)
+        tick_c.setAlpha(105)
+        p.setPen(QPen(tick_c, 1.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(cx - 4.0, cy - 19.0), QPointF(cx + 4.0, cy - 19.0))
+        p.drawLine(QPointF(cx - 4.0, cy + 19.0), QPointF(cx + 4.0, cy + 19.0))
+
+    def _paint_top_island(self, p: QPainter, tk: Dict) -> None:
+        pull = max(0.0, min(10.0, float(self._dock_pull_px)))
+        body_w = float(TOP_TAB_W)
+        body_h = float(TOP_TAB_H) + pull
+        card_x = (float(self.width()) - body_w) / 2.0
+        card_rect = QRectF(card_x, 0.0, body_w, body_h)
+        fill_path, stroke_path = build_top_island_paths(card_rect, radius=TOP_CORNER_R, ear_r=TOP_EAR_R)
+
+        p.save()
+        p.setClipRect(QRectF(0.0, 0.0, float(self.width()), float(self.height())))
+        p.fillPath(fill_path.translated(1.2, 1.8).subtracted(fill_path), QColor(*tk["shadow"]))
+        p.restore()
+
+        bounds = fill_path.boundingRect()
+        scene_pix = get_island_scene_pixmap(int(round(bounds.width())), int(round(bounds.height())), self._dn, variant="strip")
+        p.save()
+        p.setClipPath(fill_path)
+        if scene_pix is not None:
+            p.drawPixmap(bounds, scene_pix, QRectF(scene_pix.rect()))
+        else:
+            p.fillPath(fill_path, QColor(tk["bg_top"]))
+        p.restore()
+
+        bd_c = QColor(tk["border_hi"] if self._hovered else tk["border"])
+        bd_c.setAlpha(215 if self._hovered else int(tk.get("border_alpha", 140)))
+        p.setPen(QPen(bd_c, 0.95, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(stroke_path)
+
+        icon_col = tk["icon_hover"] if self._hovered else tk.get("icon_brand", tk["icon"])
+        s = 19.0
+        draw_rime_svg(p, "wolf_brush", QRectF(card_rect.center().x() - s / 2.0, card_rect.center().y() - s / 2.0, s, s), icon_col)
+
+
+def main() -> int:
+    if "--self-test" in sys.argv:
+        app = QApplication(sys.argv)
+        bar = XuanjinFloatingBar()
+        kb = bar._ensure_kb()
+        assert len(kb._keys) == 68, f"Expected 68 keys, got {len(kb._keys)}"
+        wav = _synth_thock_wav()
+        assert len(wav) > 500, "Sound synth failed"
+        bar.close()
+        kb.close()
+        print("BAR_V4_SELF_TEST_OK")
+        return 0
+
+    mutex_name = "Global\\RimeXuanjinFloatingBarMutex_v4"
+    h = ctypes.windll.kernel32.CreateMutexW(None, False, mutex_name)
+    if ctypes.windll.kernel32.GetLastError() == 183:
+        if "--open-kb" in sys.argv:
+            try:
+                import socket
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                s.sendto(b"open_kb", ("127.0.0.1", BAR_SYNC_PORT))
+                s.close()
+            except Exception:
+                pass
+        return 0
+
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    bar = XuanjinFloatingBar()
+    bar.show()
+    if "--open-kb" in sys.argv:
+        bar.show_keyboard()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

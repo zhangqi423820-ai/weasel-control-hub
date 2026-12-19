@@ -1,11 +1,4 @@
-"""Weasel Control Hub (小狼毫输入法中枢) — Standalone Open-Source Edition.
-
-A modern, persistent, zero-lag PySide6 control hub for Rime Weasel (小狼毫) & rime-ice (雾凇拼音).
-- Auto-detects Rime user directory & Weasel installation path on Windows 10/11
-- Auto-follows Windows light/dark theme (or optional AGY Launcher theme if configured)
-- Dynamically resolves <schema>.schema.yaml switch indices (zero switch-index bugs)
-- High-DPI background pixmap cache + 60fps smooth wheel scroll + debounced async deploy
-"""
+"""小狼毫输入法中枢 v3 — 同源复用 AGY 启动台「素玄 · 国潮鎏金」视觉系统（高性能缓存、零卡顿异步部署、全项核验）."""
 
 from __future__ import annotations
 
@@ -18,10 +11,9 @@ import threading
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-try:
-    import winreg
-except ImportError:
-    winreg = None
+AGY_DIR = Path(r"D:\ai\AGY\tools\AGYLauncher")
+if str(AGY_DIR) not in sys.path:
+    sys.path.insert(0, str(AGY_DIR))
 
 from PySide6.QtCore import QPoint, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
@@ -38,58 +30,27 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from xuanjin_ui import draw_svg_on_painter, paint_xuanjin_card
+from icons import draw_svg_on_painter
+import sketch_ui
+from rime_icons import RIME_SVGS, draw_rime_svg
 
 
-def detect_rime_user_dir() -> Path:
-    """Auto-detect Rime user directory: env RIME_USER_DIR -> Registry -> %APPDATA%\\Rime."""
-    env_dir = os.environ.get("RIME_USER_DIR", "").strip()
-    if env_dir:
-        p = Path(env_dir)
-        if p.exists():
-            return p
-    if winreg is not None:
-        try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Rime\Weasel") as k:
-                val, _ = winreg.QueryValueEx(k, "RimeUserDir")
-                if val and Path(val).exists():
-                    return Path(val)
-        except OSError:
-            pass
-    return Path(os.environ.get("APPDATA", str(Path.home()))) / "Rime"
+def _draw_any_svg(painter: QPainter, name: str, rect: QRectF, color: QColor) -> None:
+    if name in RIME_SVGS:
+        draw_rime_svg(painter, name, rect, color)
+    else:
+        draw_svg_on_painter(painter, name, rect, color)
 
-
-def detect_weasel_dir() -> Path:
-    """Auto-detect Weasel installation directory from Registry or Program Files."""
-    if winreg is not None:
-        for reg_path in (r"SOFTWARE\WOW6432Node\Rime\Weasel", r"SOFTWARE\Rime\Weasel"):
-            try:
-                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, reg_path) as k:
-                    val, _ = winreg.QueryValueEx(k, "WeaselRoot")
-                    if val and (Path(val) / "WeaselDeployer.exe").exists():
-                        return Path(val)
-            except OSError:
-                pass
-    for base in (Path(r"C:\Program Files\Rime"), Path(r"C:\Program Files (x86)\Rime")):
-        if base.exists():
-            cands = sorted(base.glob("weasel-*"), reverse=True)
-            for c in cands:
-                if (c / "WeaselDeployer.exe").exists():
-                    return c
-    return Path(r"C:\Program Files\Rime\weasel-0.18.0")
-
-
-RIME_DIR = detect_rime_user_dir()
-WEASEL_DIR = detect_weasel_dir()
-WEASEL_DEPLOYER = WEASEL_DIR / "WeaselDeployer.exe"
-WEASEL_SERVER = WEASEL_DIR / "WeaselServer.exe"
-
+RIME_DIR = Path(r"D:\ai\AGY\projects\Rime输入法DIY")
 HUB_CFG = RIME_DIR / "hub_state.json"
 WEASEL_YAML = RIME_DIR / "weasel.custom.yaml"
 DEFAULT_YAML = RIME_DIR / "default.custom.yaml"
 CUSTOM_PHRASE = RIME_DIR / "custom_phrase.txt"
+AGY_CFG = AGY_DIR / "launcher_config.json"
 
-OPTIONAL_AGY_CFG = Path(os.environ["AGY_LAUNCHER_CONFIG"]) if os.environ.get("AGY_LAUNCHER_CONFIG") else None
+WEASEL_DIR = Path(r"C:\Program Files\Rime\weasel-0.18.0")
+WEASEL_DEPLOYER = WEASEL_DIR / "WeaselDeployer.exe"
+WEASEL_SERVER = WEASEL_DIR / "WeaselServer.exe"
 
 PALETTES = {
     "day": {
@@ -152,7 +113,7 @@ FONTS = [
 ]
 
 DEFAULT_STATE = {
-    "appearance_mode": "follow",
+    "appearance_mode": "night",
     "highlight_style": "gold",
     "horizontal": True,
     "page_size": 7,
@@ -171,28 +132,33 @@ DEFAULT_STATE = {
 }
 
 
-def read_system_theme() -> Tuple[str, str]:
-    """Read theme from optional AGY Launcher config or Windows 10/11 system dark mode."""
-    if OPTIONAL_AGY_CFG and OPTIONAL_AGY_CFG.exists():
-        try:
-            data = json.loads(OPTIONAL_AGY_CFG.read_text(encoding="utf-8"))
-            s = data.get("settings", {})
-            t = "day" if s.get("theme", "night") == "day" else "night"
-            f = s.get("ui_font", "Microsoft YaHei UI") or "Microsoft YaHei UI"
-            return t, f
-        except Exception:
-            pass
-    if winreg is not None:
-        try:
-            with winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER,
-                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
-            ) as k:
-                light, _ = winreg.QueryValueEx(k, "AppsUseLightTheme")
-                return ("day" if int(light) == 1 else "night"), "Microsoft YaHei UI"
-        except OSError:
-            pass
+AGY_CFG = Path(r"D:\ai\AGY\tools\AGYLauncher\launcher_config.json")
+BAR_SYNC_PORT = 47891
+
+
+def read_agy_launcher_theme() -> Tuple[str, str]:
+    """仅当用户主动开启「跟随启动台」时读取 AGY 启动台当前素/玄主题。"""
+    try:
+        if AGY_CFG.exists():
+            d = json.loads(AGY_CFG.read_text(encoding="utf-8"))
+            s = d.get("settings") or {}
+            t = s.get("theme", "night")
+            return ("day" if t == "day" else "night"), str(s.get("ui_font") or "Microsoft YaHei UI")
+    except Exception:
+        pass
     return "night", "Microsoft YaHei UI"
+
+
+def notify_bar_theme_sync(dn: str, mode: str) -> None:
+    """毫秒级 UDP 实时通知悬浮状态栏与软键盘同步主题，消除轮询延迟与闪烁。"""
+    try:
+        import socket
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setblocking(False)
+        sock.sendto(f"theme:{dn}:{mode}".encode("utf-8"), ("127.0.0.1", BAR_SYNC_PORT))
+        sock.close()
+    except Exception:
+        pass
 
 
 def load_state() -> Dict:
@@ -208,15 +174,14 @@ def load_state() -> Dict:
 
 
 def save_state(st: Dict) -> None:
-    RIME_DIR.mkdir(parents=True, exist_ok=True)
     HUB_CFG.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def resolve_day_night(st: Dict) -> str:
-    mode = st.get("appearance_mode", "follow")
+    mode = st.get("appearance_mode", "night")
     if mode in ("day", "night"):
         return mode
-    return read_system_theme()[0]
+    return read_agy_launcher_theme()[0]
 
 
 def hex_to_argb(hex_rgb: str, alpha_pct: int = 100) -> str:
@@ -226,7 +191,7 @@ def hex_to_argb(hex_rgb: str, alpha_pct: int = 100) -> str:
 
 
 def parse_schema_switch_indices(schema_id: str) -> Dict[str, int]:
-    """Dynamically resolve switch indices from <schema_id>.schema.yaml."""
+    """从 <schema_id>.schema.yaml 动态解析 switches 索引，彻底避免索引错位。"""
     fallback = {
         "ascii_mode": 0,
         "ascii_punct": 1,
@@ -261,7 +226,6 @@ def parse_schema_switch_indices(schema_id: str) -> Dict[str, int]:
 
 
 def build_rime_configs(st: Dict) -> None:
-    RIME_DIR.mkdir(parents=True, exist_ok=True)
     dn = resolve_day_night(st)
     hl = st.get("highlight_style", "gold")
     alpha = int(st.get("opacity_pct", 100))
@@ -302,8 +266,8 @@ def build_rime_configs(st: Dict) -> None:
     skin_label = SKIN_NAMES.get(hl, "素玄·鎏金")
     weasel_yaml = f"""patch:
   style:
-    color_scheme: xuanjin_active
-    color_scheme_dark: xuanjin_active
+    color_scheme: agy_active
+    color_scheme_dark: agy_active
     horizontal: {horiz}
     inline_preedit: {inline_pre}
     display_tray_icon: false
@@ -331,8 +295,8 @@ def build_rime_configs(st: Dict) -> None:
       shadow_offset_y: 2
 
   preset_color_schemes:
-    xuanjin_active:
-      name: "{skin_label}"
+    agy_active:
+      name: "AGY {skin_label}"
       color_format: argb
       back_color: {back}
       border_color: {border}
@@ -420,11 +384,23 @@ def restart_weasel_server() -> None:
 
 
 def open_touch_keyboard() -> None:
-    tabtip = Path(r"C:\Program Files\Common Files\microsoft shared\ink\TabTip.exe")
-    if tabtip.exists():
-        subprocess.Popen([str(tabtip)])
-    else:
-        subprocess.Popen(["osk.exe"])
+    """打开自绘素玄软键盘（优先唤醒常驻状态栏，未运行时直接拉起）。"""
+    sig = RIME_DIR / ".open_kb_signal"
+    bar_py = RIME_DIR / "rime_bar.py"
+    try:
+        out = subprocess.check_output(
+            ["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_Process -Filter \"Name='pythonw.exe'\" | Where-Object { $_.CommandLine -like '*rime_bar.py*' }).Count"],
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            timeout=3,
+        ).decode("utf-8", errors="ignore").strip()
+        if out.isdigit() and int(out) > 0:
+            sig.write_text("1", encoding="utf-8")
+            return
+    except Exception:
+        pass
+    pyw = Path(sys.executable).with_name("pythonw.exe")
+    exe = str(pyw if pyw.exists() else Path(sys.executable))
+    subprocess.Popen([exe, str(bar_py), "--keyboard"], creationflags=subprocess.CREATE_NO_WINDOW)
 
 
 def _parse_rgba(s: str) -> QColor:
@@ -435,7 +411,7 @@ def _parse_rgba(s: str) -> QColor:
 
 
 class SmoothScrollArea(QScrollArea):
-    """60fps damped smooth-scrolling area."""
+    """60fps 阻尼惯性平滑滚轮区域，彻底消除半透明窗口滚轮顿挫感。"""
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -490,7 +466,7 @@ class SvgIconWidget(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        draw_svg_on_painter(p, self._icon_name, QRectF(0.5, 0.5, self.width() - 1, self.height() - 1), self._color)
+        _draw_any_svg(p, self._icon_name, QRectF(0.5, 0.5, self.width() - 1, self.height() - 1), self._color)
 
 
 class SvgIconButton(QPushButton):
@@ -624,6 +600,8 @@ class AgyDropdownButton(QPushButton):
 
 
 class AgyToggleRow(QWidget):
+    """明确开关语义控件：红点「已开启」/ 柔灰「未开启」，专用于二元开关项（如 Emoji 候选、窗口置顶）。"""
+
     def __init__(self, icon_name: str, label_text: str, checked: bool, on_toggle: Callable):
         super().__init__()
         self._checked = checked
@@ -738,7 +716,7 @@ class AgyActionButton(QPushButton):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         c = QColor(self._pal["gold"] if self._hovered else self._pal["ink_soft"])
-        draw_svg_on_painter(p, self._icon_name, QRectF(10, 10, 14, 14), c)
+        _draw_any_svg(p, self._icon_name, QRectF(10, 10, 14, 14), c)
 
 
 class RimeHubWindow(QWidget):
@@ -747,13 +725,15 @@ class RimeHubWindow(QWidget):
     def __init__(self):
         super().__init__()
         self.state = load_state()
-        self.dn, self.ui_font = read_system_theme()
+        self.ui_font = "Microsoft YaHei UI"
         self.dn = resolve_day_night(self.state)
         self._drag_pos = None
 
+        # 背景底图缓存（像素级复用 AGY sketch_ui.paint_sketch_card，滚动/悬停 0 重绘开销）
         self._bg_cache_key: Optional[Tuple[int, int, str, float]] = None
         self._bg_cache_pix: Optional[QPixmap] = None
 
+        # 后台异步部署状态控制
         self._deploy_lock = threading.Lock()
         self._deploy_running = False
         self._deploy_queued = False
@@ -789,16 +769,23 @@ class RimeHubWindow(QWidget):
         self._build_ui()
         self.apply_theme_styles()
 
+    def _get_agy_mtime(self) -> int:
+        try:
+            return AGY_CFG.stat().st_mtime_ns
+        except Exception:
+            return 0
+
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
         outer.setContentsMargins(18, 16, 18, 15)
         outer.setSpacing(10)
 
+        # 顶部标题栏
         hdr = QHBoxLayout()
         hdr.setSpacing(8)
-        self.logo_ico = SvgIconWidget("launcher_logo", 18)
+        self.logo_ico = SvgIconWidget("wolf_brush", 19)
         self.title_lbl = QLabel("小狼毫输入法中枢")
-        self.status_pill = QLabel("跟随 · 玄")
+        self.status_pill = QLabel("独立 · 玄")
         self.status_pill.setFixedHeight(22)
 
         self.pin_btn = SvgIconButton("pin_filled" if self.state["always_on_top"] else "pin", "窗口始终置顶")
@@ -819,6 +806,7 @@ class RimeHubWindow(QWidget):
         hdr.addWidget(self.close_btn)
         outer.addLayout(hdr)
 
+        # 平滑滚动主区
         self.scroll = SmoothScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -831,11 +819,12 @@ class RimeHubWindow(QWidget):
         self.scroll.setWidget(body)
         outer.addWidget(self.scroll, 1)
 
+        # ── 分区一：候选框皮肤与样式 ──
         self._add_section_header(bl, "候选框皮肤与样式")
 
         self._add_segmented_row(
             bl, "moon", "主题模式", "appearance_mode",
-            [("follow", "跟随"), ("day", "素"), ("night", "玄")],
+            [("follow", "跟随启动台"), ("day", "素"), ("night", "玄")],
             lambda v: self._set_state("appearance_mode", v, immediate=True),
         )
         self._add_segmented_row(
@@ -871,6 +860,7 @@ class RimeHubWindow(QWidget):
             lambda v: self._set_state("corner_radius", v, from_slider=True),
         )
 
+        # ── 分区二：输入行为与状态 ──
         self._add_divider(bl)
         self._add_section_header(bl, "输入行为与状态")
 
@@ -911,6 +901,7 @@ class RimeHubWindow(QWidget):
         self._toggles.append(self.emoji_toggle)
         bl.addWidget(self.emoji_toggle)
 
+        # ── 分区三：中枢设置与小狼毫工具 ──
         self._add_divider(bl)
         self._add_section_header(bl, "中枢设置与小狼毫工具")
 
@@ -924,12 +915,12 @@ class RimeHubWindow(QWidget):
         grid = QGridLayout()
         grid.setSpacing(8)
         actions = [
-            ("dock", "26 键触摸键盘", open_touch_keyboard),
-            ("edit", "编辑快捷短语", self._open_custom_phrase),
+            ("soft_keyboard", "素玄软键盘", open_touch_keyboard),
+            ("edit", "编辑快捷短语", lambda: os.startfile(str(CUSTOM_PHRASE))),
             ("cat_book", "用户词典管理", lambda: run_weasel_cmd_async("/dict")),
             ("refresh", "用户资料同步", lambda: run_weasel_cmd_async("/sync")),
             ("restart", "重启算法服务", restart_weasel_server),
-            ("folder", "打开配置目录", lambda: os.startfile(str(RIME_DIR))),
+            ("folder", "打开 DIY 目录", lambda: os.startfile(str(RIME_DIR))),
         ]
         for idx, (ico, label, fn) in enumerate(actions):
             btn = AgyActionButton(ico, label, fn)
@@ -941,12 +932,6 @@ class RimeHubWindow(QWidget):
         self.foot_lbl.setFixedHeight(26)
         self.foot_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         outer.addWidget(self.foot_lbl)
-
-    def _open_custom_phrase(self) -> None:
-        RIME_DIR.mkdir(parents=True, exist_ok=True)
-        if not CUSTOM_PHRASE.exists():
-            CUSTOM_PHRASE.write_text("# Rime custom_phrase.txt\n", encoding="utf-8")
-        os.startfile(str(CUSTOM_PHRASE))
 
     def _add_divider(self, parent_layout) -> None:
         div = QFrame()
@@ -1060,6 +1045,12 @@ class RimeHubWindow(QWidget):
                 self.apply_theme_styles()
             elif key == "appearance_mode":
                 self._update_status_pill()
+            if key == "appearance_mode":
+                try:
+                    save_state(self.state)
+                except Exception:
+                    pass
+                notify_bar_theme_sync(self.dn, str(self.state.get("appearance_mode", "night")))
         self.foot_lbl.setText("已记录更改，后台静默部署中...")
         self._deploy_timer.start(120 if immediate else 400)
 
@@ -1071,6 +1062,7 @@ class RimeHubWindow(QWidget):
                 return
             self._deploy_running = True
             self._deploy_queued = False
+
         threading.Thread(target=self._deploy_worker, args=(snapshot,), daemon=True).start()
 
     def _deploy_worker(self, snapshot: Dict) -> None:
@@ -1100,25 +1092,25 @@ class RimeHubWindow(QWidget):
 
     def _on_deploy_finished(self, ok: bool, summary: str) -> None:
         self._update_status_pill()
-        self.foot_lbl.setText(summary if ok else "配置已写入（未检测到小狼毫部署器）")
+        self.foot_lbl.setText(summary if ok else "配置已写入（若未生效请点右上角刷新）")
 
     def _force_deploy(self) -> None:
         self.foot_lbl.setText("正在手动重新部署小狼毫...")
         self._deploy_timer.start(10)
 
     def _poll_system_theme(self) -> None:
-        if self.state.get("appearance_mode", "follow") != "follow":
+        if self.state.get("appearance_mode", "night") != "follow":
             return
-        sys_dn, sys_font = read_system_theme()
-        if sys_dn != self.dn or sys_font != self.ui_font:
-            self.dn = sys_dn
-            self.ui_font = sys_font
+        agy_dn, _ = read_agy_launcher_theme()
+        if agy_dn != self.dn:
+            self.dn = agy_dn
             self.apply_theme_styles()
+            notify_bar_theme_sync(self.dn, "follow")
             self._deploy_timer.start(100)
 
     def _update_status_pill(self) -> None:
         dn_txt = "素" if self.dn == "day" else "玄"
-        mode_txt = "跟随" if self.state["appearance_mode"] == "follow" else "手动"
+        mode_txt = "跟随" if self.state["appearance_mode"] == "follow" else "独立"
         self.status_pill.setText(f"{mode_txt} · {dn_txt}")
 
     def _refresh_segment_group(self, state_key: str) -> None:
@@ -1153,7 +1145,18 @@ class RimeHubWindow(QWidget):
         pix.setDevicePixelRatio(dpr)
         pix.fill(Qt.GlobalColor.transparent)
         p = QPainter(pix)
-        paint_xuanjin_card(p, self.width(), self.height(), theme=self.dn, radius=10.0)
+        sketch_ui.set_current_style("xuanjin")
+        sketch_ui.set_current_cloud_style("guochao")
+        sketch_ui.set_current_theme(self.dn)
+        sketch_ui.set_current_opacity(100)
+        sketch_ui.paint_sketch_card(
+            p,
+            self.width(),
+            self.height(),
+            seed=47,
+            radius=10.0,
+            acrylic_active=False,
+        )
         p.end()
         self._bg_cache_key = key
         self._bg_cache_pix = pix
@@ -1243,6 +1246,12 @@ class RimeHubWindow(QWidget):
 
 
 def main() -> None:
+    if "--sync-theme" in sys.argv:
+        st = load_state()
+        build_rime_configs(st)
+        run_weasel_deploy_sync()
+        sys.exit(0)
+
     app = QApplication(sys.argv)
     win = RimeHubWindow()
     geo = app.primaryScreen().availableGeometry()
@@ -1250,20 +1259,15 @@ def main() -> None:
     win.show()
 
     if "--self-test" in sys.argv:
-        assets_dir = Path(__file__).resolve().parent / "assets"
-        assets_dir.mkdir(parents=True, exist_ok=True)
-
         def _run_test():
-            win.state["appearance_mode"] = "day"
-            win.state["highlight_style"] = "gold"
             win.dn = "day"
             win.apply_theme_styles()
-            win.grab().save(str(assets_dir / "xuanjin_preview_day.png"))
-            win.state["appearance_mode"] = "night"
-            win.state["highlight_style"] = "gold"
+            win.grab().save(str(RIME_DIR / "_verify_day.png"))
             win.dn = "night"
             win.apply_theme_styles()
-            win.grab().save(str(assets_dir / "xuanjin_preview_night.png"))
+            win.grab().save(str(RIME_DIR / "_verify_night.png"))
+            save_state(win.state)
+            build_rime_configs(win.state)
             app.quit()
 
         QTimer.singleShot(250, _run_test)
