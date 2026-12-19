@@ -1,16 +1,25 @@
-"""Standalone Xuanjin (素玄 · 国潮鎏金) vector UI & icon engine for Weasel Control Hub.
+"""Standalone Xuanjin (素玄 · 国潮鎏金) vector UI & artwork engine for Weasel Control Hub.
 
+Loads high-resolution Xuanjin artwork (assets/xuanjin_day.jpg & assets/xuanjin_night.jpg)
+with 2x HiDPI scaling, bottom-right anchoring, seamless top silk-paper extension,
+subtracted soft drop shadow, and minimalist 1px gold hairline border.
 Zero external dependencies beyond PySide6. MIT Licensed.
 """
 
 from __future__ import annotations
 
-import math
-from typing import Dict
+from functools import lru_cache
+from pathlib import Path
+from typing import Dict, Optional, Tuple
 
 from PySide6.QtCore import QByteArray, QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen, QRadialGradient
+from PySide6.QtGui import QColor, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QRadialGradient
 from PySide6.QtSvg import QSvgRenderer
+
+BASE_DIR = Path(__file__).resolve().parent
+
+_DAY_BACKDROPS = ("assets/xuanjin_day.jpg", "assets/xuanjin_day.png", "素配图.jpg")
+_NIGHT_BACKDROPS = ("assets/xuanjin_night.jpg", "assets/xuanjin_night.png", "玄配图.jpg")
 
 SVG_ICONS: Dict[str, str] = {
     "launcher_logo": (
@@ -77,7 +86,7 @@ SVG_ICONS: Dict[str, str] = {
         '1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 '
         '2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 '
         '1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9'
-        'a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 '
+        'a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 '
         '0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 '
         '0 0 0-1.51 1z"/>'
         "</svg>"
@@ -170,9 +179,116 @@ def draw_svg_on_painter(painter: QPainter, name: str, rect: QRectF, color: QColo
     renderer.render(painter, rect)
 
 
+@lru_cache(maxsize=4)
+def _load_backdrop_bundle(is_night: bool) -> Tuple[Optional[QImage], QColor]:
+    """Load bundled Xuanjin backdrop artwork and sample its top silk-paper average color."""
+    fallback = QColor("#11151B") if is_night else QColor("#FDF7EF")
+    cands = _NIGHT_BACKDROPS if is_night else _DAY_BACKDROPS
+    path: Optional[Path] = None
+    for rel in cands:
+        p = BASE_DIR / rel
+        if p.is_file():
+            path = p
+            break
+    if path is None:
+        return None, fallback
+
+    img = QImage(str(path))
+    if img.isNull():
+        return None, fallback
+    img = img.convertToFormat(QImage.Format.Format_ARGB32)
+
+    iw, ih = img.width(), img.height()
+    r = g = b = cnt = 0
+    step_x = max(1, iw // 24)
+    step_y = max(1, int(ih * 0.17) // 12)
+    for y in range(int(ih * 0.04), max(int(ih * 0.04) + 1, int(ih * 0.20)), step_y):
+        for x in range(int(iw * 0.08), max(int(iw * 0.08) + 1, int(iw * 0.92)), step_x):
+            c = img.pixelColor(x, y)
+            r += c.red()
+            g += c.green()
+            b += c.blue()
+            cnt += 1
+    avg_c = QColor(r // cnt, g // cnt, b // cnt) if cnt > 0 else fallback
+    return img, avg_c
+
+
+def _paint_card_artwork(painter: QPainter, card_rect: QRectF, is_night: bool, dpr: float = 2.0) -> None:
+    """Paint Xuanjin HD artwork inside card_rect with bottom-right anchor and seamless top extension."""
+    img, bg_color = _load_backdrop_bundle(is_night)
+    painter.fillRect(card_rect, bg_color)
+
+    if img is None:
+        grad = QLinearGradient(card_rect.topLeft(), card_rect.bottomRight())
+        if is_night:
+            grad.setColorAt(0.0, QColor("#14181F"))
+            grad.setColorAt(1.0, QColor("#0A0C10"))
+        else:
+            grad.setColorAt(0.0, QColor("#FFFEFC"))
+            grad.setColorAt(1.0, QColor("#F3ECE0"))
+        painter.fillRect(card_rect, grad)
+        return
+
+    w = card_rect.width()
+    h = card_rect.height()
+    ox = card_rect.left()
+    oy = card_rect.top()
+    iw, ih = float(img.width()), float(img.height())
+
+    scale = w / iw
+    draw_w = iw * scale
+    draw_h = ih * scale
+    if h < draw_h * 0.54:
+        scale = max(h / (ih * 0.54), (w / iw) * 0.66)
+        draw_w = iw * scale
+        draw_h = ih * scale
+
+    dx = w - draw_w
+    dy = h - draw_h
+
+    if dy > 0.5:
+        top_strip_h = max(16, int(ih * 0.22))
+        top_strip = img.copy(0, 0, int(iw), top_strip_h)
+        ext_target = QRectF(ox + dx, oy, draw_w, dy + 14.0)
+        painter.drawImage(ext_target, top_strip.mirrored(False, True))
+
+        blend_h = min(28.0, dy + 10.0)
+        seam_y = oy + max(0.0, dy - blend_h * 0.5)
+        seam_grad = QLinearGradient(0.0, seam_y, 0.0, seam_y + blend_h)
+        seam_grad.setColorAt(0.0, QColor(bg_color.red(), bg_color.green(), bg_color.blue(), 0))
+        seam_grad.setColorAt(0.5, QColor(bg_color.red(), bg_color.green(), bg_color.blue(), 110))
+        seam_grad.setColorAt(1.0, QColor(bg_color.red(), bg_color.green(), bg_color.blue(), 0))
+        painter.fillRect(QRectF(ox, seam_y, w, blend_h), seam_grad)
+
+    if dx > 0.5:
+        left_strip_w = max(16, int(iw * 0.14))
+        left_strip = img.copy(0, 0, left_strip_w, int(ih * 0.35))
+        painter.drawImage(QRectF(ox, oy, dx + 12.0, h), left_strip)
+
+    tw = max(1, int(round(draw_w * dpr)))
+    th = max(1, int(round(draw_h * dpr)))
+    scaled = img.scaled(tw, th, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    scaled.setDevicePixelRatio(dpr)
+    painter.drawImage(QPointF(ox + dx, oy + dy), scaled)
+
+    if dx > 0.5:
+        lfade = QLinearGradient(ox + max(0.0, dx - 10.0), 0.0, ox + dx + 26.0, 0.0)
+        lfade.setColorAt(0.0, bg_color)
+        lfade.setColorAt(1.0, QColor(bg_color.red(), bg_color.green(), bg_color.blue(), 0))
+        painter.fillRect(QRectF(ox + max(0.0, dx - 10.0), oy, 36.0, h), lfade)
+
+    guard = QRadialGradient(ox + w * 0.14, oy + h * 0.94, max(w * 0.50, h * 0.22))
+    a0 = 48 if is_night else 42
+    guard.setColorAt(0.0, QColor(bg_color.red(), bg_color.green(), bg_color.blue(), a0))
+    guard.setColorAt(0.60, QColor(bg_color.red(), bg_color.green(), bg_color.blue(), a0 // 3))
+    guard.setColorAt(1.0, QColor(bg_color.red(), bg_color.green(), bg_color.blue(), 0))
+    painter.fillRect(card_rect, guard)
+
+
 def paint_xuanjin_card(painter: QPainter, width: int, height: int, theme: str = "night", radius: float = 10.0) -> QRectF:
-    """Draw a refined Xuanjin (素玄 · 国潮鎏金) card with soft drop shadow, golden cloud accent, and 1px gold hairline."""
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    """Draw a Xuanjin (素玄 · 国潮鎏金) card with soft drop shadow, HD golden-cloud artwork, and 1px gold border."""
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
     is_night = theme == "night"
 
     card_rect = QRectF(4.0, 4.0, max(12.0, width - 11.0), max(12.0, height - 11.0))
@@ -180,7 +296,6 @@ def paint_xuanjin_card(painter: QPainter, width: int, height: int, theme: str = 
     card_path = QPainterPath()
     card_path.addRoundedRect(card_rect, xj_r, xj_r)
 
-    # Subtracted soft drop shadow
     sh_rgb = (0, 0, 0) if is_night else (96, 82, 58)
     for dy, expand, alpha in ((4.0, 2.4, 22 if is_night else 13), (1.8, 0.9, 34 if is_night else 20)):
         sh_rect = card_rect.adjusted(-expand * 0.5, dy - 0.3, expand, dy + expand * 0.6)
@@ -188,64 +303,11 @@ def paint_xuanjin_card(painter: QPainter, width: int, height: int, theme: str = 
         sh_path.addRoundedRect(sh_rect, xj_r + 1.0, xj_r + 1.0)
         painter.fillPath(sh_path.subtracted(card_path), QColor(sh_rgb[0], sh_rgb[1], sh_rgb[2], alpha))
 
-    # Card base fill
     painter.save()
     painter.setClipPath(card_path)
-    bg_grad = QLinearGradient(card_rect.topLeft(), card_rect.bottomLeft())
-    if is_night:
-        bg_grad.setColorAt(0.0, QColor("#12171E"))
-        bg_grad.setColorAt(0.6, QColor("#10141A"))
-        bg_grad.setColorAt(1.0, QColor("#161B23"))
-    else:
-        bg_grad.setColorAt(0.0, QColor("#FEF9F1"))
-        bg_grad.setColorAt(0.6, QColor("#FAF3E6"))
-        bg_grad.setColorAt(1.0, QColor("#F4EAD8"))
-    painter.fillRect(card_rect, bg_grad)
-
-    # Subtle radial gold glow near bottom-right
-    glow = QRadialGradient(
-        QPointF(card_rect.right() - card_rect.width() * 0.22, card_rect.bottom() - card_rect.height() * 0.08),
-        card_rect.width() * 0.65,
-    )
-    if is_night:
-        glow.setColorAt(0.0, QColor(216, 186, 119, 34))
-        glow.setColorAt(0.55, QColor(180, 140, 68, 14))
-        glow.setColorAt(1.0, QColor(180, 140, 68, 0))
-    else:
-        glow.setColorAt(0.0, QColor(196, 158, 82, 46))
-        glow.setColorAt(0.55, QColor(196, 158, 82, 16))
-        glow.setColorAt(1.0, QColor(196, 158, 82, 0))
-    painter.fillRect(card_rect, glow)
-
-    # Decorative flowing golden cloud ribbon lines at the bottom
-    base_y = card_rect.bottom() - 48.0
-    w = card_rect.width()
-    for layer, (amp, freq, phase, alpha, pen_w) in enumerate(
-        (
-            (18.0, 2.1, 0.4, 52 if is_night else 68, 1.3),
-            (13.0, 2.8, 1.8, 36 if is_night else 48, 1.0),
-            (9.0, 3.6, 3.1, 24 if is_night else 34, 0.8),
-        )
-    ):
-        wave = QPainterPath()
-        steps = 48
-        for i in range(steps + 1):
-            t = i / steps
-            x = card_rect.left() + t * w
-            y = base_y + layer * 14.0 + math.sin(t * math.pi * freq + phase) * amp
-            if i == 0:
-                wave.moveTo(x, y)
-            else:
-                wave.lineTo(x, y)
-        gold_line = QColor("#D8BA77" if is_night else "#B58F44")
-        gold_line.setAlpha(alpha)
-        painter.setPen(QPen(gold_line, pen_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawPath(wave)
-
+    _paint_card_artwork(painter, card_rect, is_night=is_night, dpr=2.0)
     painter.restore()
 
-    # Minimalist 1px gold hairline outer border
     gold_outer = QColor("#D8BA77" if is_night else "#B58F44")
     gold_outer.setAlpha(118 if is_night else 138)
     painter.setPen(QPen(gold_outer, 1.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
