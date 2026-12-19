@@ -1254,12 +1254,16 @@ def main() -> None:
         assets_dir.mkdir(parents=True, exist_ok=True)
 
         def _run_test():
+            win.state["appearance_mode"] = "day"
+            win.state["highlight_style"] = "gold"
             win.dn = "day"
             win.apply_theme_styles()
-            win.grab().save(str(assets_dir / "preview_day.png"))
+            win.grab().save(str(assets_dir / "xuanjin_preview_day.png"))
+            win.state["appearance_mode"] = "night"
+            win.state["highlight_style"] = "gold"
             win.dn = "night"
             win.apply_theme_styles()
-            win.grab().save(str(assets_dir / "preview_night.png"))
+            win.grab().save(str(assets_dir / "xuanjin_preview_night.png"))
             app.quit()
 
         QTimer.singleShot(250, _run_test)

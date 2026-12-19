@@ -3,9 +3,9 @@
 一款面向 Windows **Rime 小狼毫（Weasel）+ 雾凇拼音（rime-ice）** 的高颜值、零卡顿、独立开箱即用可视化控制中枢，采用「素玄 · 国潮鎏金」设计语言，关闭即释放全部资源、平时打字零性能干扰。
 
 <p align="center">
-  <img src="assets/preview_night.png" width="320" alt="玄 · 深色模式" />
+  <img src="assets/xuanjin_preview_night.png" width="320" alt="玄 · 深色模式" />
   &nbsp;&nbsp;
-  <img src="assets/preview_day.png" width="320" alt="素 · 浅色模式" />
+  <img src="assets/xuanjin_preview_day.png" width="320" alt="素 · 浅色模式" />
 </p>
 
 ## 核心特性
