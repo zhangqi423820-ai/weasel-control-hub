@@ -77,6 +77,8 @@ def load_voice_secrets() -> Dict[str, Any]:
     default: Dict[str, Any] = {
         "provider": "moss",
         "keys": {},
+        "key_presets": {},
+        "active_key_preset": {},
         "custom_url": "",
         "custom_model": "whisper-1",
         "vad_threshold": 0.012,
@@ -91,6 +93,10 @@ def load_voice_secrets() -> Dict[str, Any]:
                 default.update(d)
                 if not isinstance(default.get("keys"), dict):
                     default["keys"] = {}
+                if not isinstance(default.get("key_presets"), dict):
+                    default["key_presets"] = {}
+                if not isinstance(default.get("active_key_preset"), dict):
+                    default["active_key_preset"] = {}
                 # 兼容旧字段迁移
                 if "silence_cut_sec" not in d and "long_silence_sec" in d:
                     default["silence_cut_sec"] = float(d["long_silence_sec"])
@@ -99,9 +105,33 @@ def load_voice_secrets() -> Dict[str, Any]:
     return default
 
 
+def get_provider_key_presets(sec: Dict[str, Any], provider: str) -> Tuple[List[Dict[str, str]], str]:
+    """获取指定厂商的 API Key 预设列表与当前激活预设 ID（自动兼容迁移旧版单 Key 配置）。"""
+    pid = (provider or "moss").strip().lower()
+    raw_list = (sec.get("key_presets") or {}).get(pid)
+    presets: List[Dict[str, str]] = []
+    if isinstance(raw_list, list):
+        for idx, item in enumerate(raw_list):
+            if isinstance(item, dict):
+                item_id = str(item.get("id") or f"{pid}_{idx + 1}").strip()
+                item_name = str(item.get("name") or f"预设{idx + 1:02d}").strip()
+                item_key = str(item.get("key") or "").strip()
+                presets.append({"id": item_id, "name": item_name, "key": item_key})
+    if not presets:
+        legacy_key = str((sec.get("keys") or {}).get(pid) or "").strip()
+        default_name = f"{pid.upper()}01" if pid != "custom" else "默认密钥"
+        presets.append({"id": f"{pid}_1", "name": default_name, "key": legacy_key})
+    active_id = str((sec.get("active_key_preset") or {}).get(pid) or "").strip()
+    if not any(p["id"] == active_id for p in presets):
+        active_id = presets[0]["id"]
+    return presets, active_id
+
+
 def save_voice_secrets(data: Dict[str, Any]) -> None:
     try:
-        SECRETS_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp = SECRETS_PATH.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(SECRETS_PATH)
     except Exception:
         pass
 
@@ -118,7 +148,9 @@ def resolve_asr_config(provider: Optional[str] = None) -> Dict[str, str]:
     else:
         base_url = preset["base_url"]
         model = preset["model"]
-    api_key = str((sec.get("keys") or {}).get(pid) or "").strip()
+    presets, active_id = get_provider_key_presets(sec, pid)
+    active_item = next((p for p in presets if p["id"] == active_id), presets[0])
+    api_key = str(active_item.get("key") or (sec.get("keys") or {}).get(pid) or "").strip()
     hotwords = str(sec.get("hotwords") or "").strip()
     auto_punct = bool(sec.get("auto_punct", True))
     prompt_parts: List[str] = []
@@ -129,6 +161,7 @@ def resolve_asr_config(provider: Optional[str] = None) -> Dict[str, str]:
     return {
         "provider": pid,
         "label": preset["label"],
+        "preset_name": active_item.get("name", ""),
         "base_url": base_url,
         "model": model,
         "api_key": api_key,

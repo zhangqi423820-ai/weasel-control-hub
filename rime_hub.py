@@ -36,6 +36,7 @@ from rime_icons import draw_rime_svg
 from rime_voice import (
     ASR_PRESET_MAP,
     MicLevelTester,
+    get_provider_key_presets,
     load_voice_secrets,
     save_voice_secrets,
     test_asr_connection,
@@ -1144,6 +1145,8 @@ class VoiceSettingsDialog(QDialog):
         self._ui_font = ui_font
         self._drag_pos: Optional[QPoint] = None
         self._sec = load_voice_secrets()
+        self._key_presets, self._active_preset_id = get_provider_key_presets(self._sec, self._provider)
+        self._preset_btns: List[QPushButton] = []
         self._preset = ASR_PRESET_MAP[self._provider]
         self._bg_pix: Optional[QPixmap] = None
         self._sec_labels: List[QLabel] = []
@@ -1228,8 +1231,44 @@ class VoiceSettingsDialog(QDialog):
         hdr.addWidget(self._close_btn)
         root.addLayout(hdr)
 
-        # 分区一：接口凭证
-        self._add_sec(root, "接口与凭证")
+        # 分区一：接口凭证与多密钥预设管理
+        self._add_sec(root, "接口与凭证（支持多 Key 预设一键切换）")
+
+        preset_bar = QHBoxLayout()
+        preset_bar.setSpacing(6)
+        self._preset_pill_wrap = QWidget()
+        self._preset_pill_wrap.setStyleSheet("background: transparent;")
+        self._preset_pill_lay = QHBoxLayout(self._preset_pill_wrap)
+        self._preset_pill_lay.setContentsMargins(0, 0, 0, 0)
+        self._preset_pill_lay.setSpacing(5)
+        self.add_preset_btn = QPushButton("+ 新增")
+        self.add_preset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.add_preset_btn.setFixedSize(54, 26)
+        self.add_preset_btn.clicked.connect(self._add_key_preset)
+        self.del_preset_btn = QPushButton("删除")
+        self.del_preset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.del_preset_btn.setFixedSize(44, 26)
+        self.del_preset_btn.clicked.connect(self._delete_key_preset)
+        preset_bar.addWidget(self._preset_pill_wrap, 1)
+        preset_bar.addWidget(self.add_preset_btn)
+        preset_bar.addWidget(self.del_preset_btn)
+        root.addLayout(preset_bar)
+
+        n_row = QHBoxLayout()
+        n_row.setSpacing(6)
+        n_ico = SvgIconWidget("edit", 14)
+        n_lbl = QLabel("预设名称")
+        n_lbl.setFixedWidth(64)
+        self._row_icons.append(n_ico)
+        self._labels.append(n_lbl)
+        self.preset_name_edit = QLineEdit()
+        self.preset_name_edit.setPlaceholderText("例如：MOSS01、备用号")
+        self.preset_name_edit.setFixedHeight(28)
+        self.preset_name_edit.textEdited.connect(self._on_preset_name_edited)
+        n_row.addWidget(n_ico)
+        n_row.addWidget(n_lbl)
+        n_row.addWidget(self.preset_name_edit, 1)
+        root.addLayout(n_row)
 
         k_row = QHBoxLayout()
         k_row.setSpacing(6)
@@ -1238,10 +1277,11 @@ class VoiceSettingsDialog(QDialog):
         k_lbl.setFixedWidth(64)
         self._row_icons.append(k_ico)
         self._labels.append(k_lbl)
-        self.key_edit = QLineEdit(str((self._sec.get("keys") or {}).get(self._provider, "")))
+        self.key_edit = QLineEdit()
         self.key_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.key_edit.setPlaceholderText("仅存本机，不上传开源仓库")
         self.key_edit.setFixedHeight(29)
+        self.key_edit.textEdited.connect(self._on_preset_key_edited)
         self.eye_btn = QPushButton("显示")
         self.eye_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.eye_btn.setFixedSize(48, 29)
@@ -1251,6 +1291,9 @@ class VoiceSettingsDialog(QDialog):
         k_row.addWidget(self.key_edit, 1)
         k_row.addWidget(self.eye_btn)
         root.addLayout(k_row)
+
+        self._rebuild_preset_pills()
+        self._load_active_preset_to_inputs()
 
         u_row = QHBoxLayout()
         u_row.setSpacing(6)
@@ -1422,17 +1465,133 @@ class VoiceSettingsDialog(QDialog):
         if self._calibrating:
             self._calib_samples.append(rms)
 
+    def _current_preset_item(self) -> Dict[str, str]:
+        for item in self._key_presets:
+            if item["id"] == self._active_preset_id:
+                return item
+        self._active_preset_id = self._key_presets[0]["id"]
+        return self._key_presets[0]
+
+    def _rebuild_preset_pills(self) -> None:
+        while self._preset_pill_lay.count():
+            child = self._preset_pill_lay.takeAt(0)
+            w = child.widget()
+            if w is not None:
+                w.deleteLater()
+        self._preset_btns.clear()
+        for item in self._key_presets:
+            btn = QPushButton(item["name"])
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setFixedHeight(26)
+            btn.setProperty("preset_id", item["id"])
+            btn.clicked.connect(lambda _chk=False, pid=item["id"]: self._select_key_preset(pid))
+            self._preset_pill_lay.addWidget(btn)
+            self._preset_btns.append(btn)
+        self._preset_pill_lay.addStretch(1)
+        self._style_preset_pills()
+
+    def _style_preset_pills(self) -> None:
+        p = self._pal
+        f = self._ui_font
+        pill_on = (
+            f"QPushButton {{ background: {p['surface_hover']}; color: {p['gold']}; border: 1px solid {p['line_active']}; "
+            f"border-radius: 6px; padding: 0 9px; font-family: '{f}'; font-size: 11px; font-weight: 600; }}"
+        )
+        pill_off = (
+            f"QPushButton {{ background: {p['surface']}; color: {p['ink_soft']}; border: 1px solid {p['line_soft']}; "
+            f"border-radius: 6px; padding: 0 9px; font-family: '{f}'; font-size: 11px; }}"
+            f"QPushButton:hover {{ border-color: {p['line_active']}; color: {p['ink']}; background: {p['surface_hover']}; }}"
+        )
+        for btn in self._preset_btns:
+            is_cur = (btn.property("preset_id") == self._active_preset_id)
+            btn.setStyleSheet(pill_on if is_cur else pill_off)
+
+    def _load_active_preset_to_inputs(self) -> None:
+        item = self._current_preset_item()
+        self.preset_name_edit.blockSignals(True)
+        self.key_edit.blockSignals(True)
+        self.preset_name_edit.setText(item["name"])
+        self.key_edit.setText(item["key"])
+        self.preset_name_edit.blockSignals(False)
+        self.key_edit.blockSignals(False)
+
+    def _select_key_preset(self, preset_id: str) -> None:
+        if preset_id == self._active_preset_id:
+            return
+        self._active_preset_id = preset_id
+        self._load_active_preset_to_inputs()
+        self._style_preset_pills()
+        cur = self._current_preset_item()
+        if hasattr(self, "status_lbl"):
+            self.status_lbl.setText(f"已切换至预设 · {cur['name']}（点保存设置立即生效）")
+
+    def _on_preset_name_edited(self, text: str) -> None:
+        cur = self._current_preset_item()
+        clean = text.strip() or "未命名"
+        cur["name"] = clean
+        for btn in self._preset_btns:
+            if btn.property("preset_id") == cur["id"]:
+                btn.setText(clean)
+                break
+
+    def _on_preset_key_edited(self, text: str) -> None:
+        cur = self._current_preset_item()
+        cur["key"] = text.strip()
+
+    def _add_key_preset(self) -> None:
+        idx = len(self._key_presets) + 1
+        prefix = self._provider.upper() if self._provider != "custom" else "KEY"
+        existing_names = {p["name"] for p in self._key_presets}
+        name = f"{prefix}{idx:02d}"
+        while name in existing_names:
+            idx += 1
+            name = f"{prefix}{idx:02d}"
+        new_id = f"{self._provider}_{idx}_{int(os.getpid())}"
+        self._key_presets.append({"id": new_id, "name": name, "key": ""})
+        self._active_preset_id = new_id
+        self._rebuild_preset_pills()
+        self._load_active_preset_to_inputs()
+        self.key_edit.setFocus()
+        if hasattr(self, "status_lbl"):
+            self.status_lbl.setText(f"已新建预设 · {name}，请填入 API Key 后保存")
+
+    def _delete_key_preset(self) -> None:
+        if len(self._key_presets) <= 1:
+            self._key_presets[0]["key"] = ""
+            self._load_active_preset_to_inputs()
+            if hasattr(self, "status_lbl"):
+                self.status_lbl.setText("已清空唯一预设的 API Key")
+            return
+        removed = self._current_preset_item()
+        self._key_presets = [p for p in self._key_presets if p["id"] != self._active_preset_id]
+        self._active_preset_id = self._key_presets[0]["id"]
+        self._rebuild_preset_pills()
+        self._load_active_preset_to_inputs()
+        if hasattr(self, "status_lbl"):
+            self.status_lbl.setText(f"已删除预设 · {removed['name']}")
+
     def _toggle_key_vis(self) -> None:
         is_pwd = self.key_edit.echoMode() == QLineEdit.EchoMode.Password
         self.key_edit.setEchoMode(QLineEdit.EchoMode.Normal if is_pwd else QLineEdit.EchoMode.Password)
         self.eye_btn.setText("隐藏" if is_pwd else "显示")
 
     def _collect_and_save(self) -> None:
+        cur = self._current_preset_item()
+        cur["name"] = self.preset_name_edit.text().strip() or cur["name"] or "默认密钥"
+        cur["key"] = self.key_edit.text().strip()
+
         sec = load_voice_secrets()
         keys = dict(sec.get("keys") or {})
-        keys[self._provider] = self.key_edit.text().strip()
+        keys[self._provider] = cur["key"]
+        key_presets = dict(sec.get("key_presets") or {})
+        key_presets[self._provider] = [dict(p) for p in self._key_presets]
+        active_map = dict(sec.get("active_key_preset") or {})
+        active_map[self._provider] = self._active_preset_id
+
         sec["provider"] = self._provider
         sec["keys"] = keys
+        sec["key_presets"] = key_presets
+        sec["active_key_preset"] = active_map
         if self._provider == "custom":
             sec["custom_url"] = self.url_edit.text().strip()
             sec["custom_model"] = self.model_edit.text().strip() or "whisper-1"
@@ -1498,7 +1657,7 @@ class VoiceSettingsDialog(QDialog):
             f"QLineEdit:focus {{ border-color: {p['line_active']}; }}"
             f"QLineEdit:read-only {{ color: {p['ink_muted']}; background: {p['surface_alt']}; }}"
         )
-        for w in (self.key_edit, self.url_edit, self.model_edit, self.hotwords_edit):
+        for w in (self.preset_name_edit, self.key_edit, self.url_edit, self.model_edit, self.hotwords_edit):
             w.setStyleSheet(edit_css)
         btn_sub = (
             f"QPushButton {{ background: {p['surface']}; color: {p['ink']}; border: 1px solid {p['line_soft']}; "
@@ -1510,6 +1669,9 @@ class VoiceSettingsDialog(QDialog):
             f"border-radius: 6px; font-family: '{f}'; font-size: 12px; font-weight: 500; }}"
             f"QPushButton:hover {{ background: {p['surface_hover']}; }}"
         )
+        self.add_preset_btn.setStyleSheet(btn_sub)
+        self.del_preset_btn.setStyleSheet(btn_sub)
+        self._style_preset_pills()
         self.eye_btn.setStyleSheet(btn_sub)
         self.mic_test_btn.setStyleSheet(btn_sub)
         self.calib_btn.setStyleSheet(btn_sub)
