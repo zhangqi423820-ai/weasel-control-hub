@@ -1582,16 +1582,74 @@ def _phys_to_qt_point(px: float, py: float) -> QPoint:
     return QPoint(int(round(px / dpr)), int(round(py / dpr)))
 
 
-def _get_caret_or_cursor_pos(hud_h: int = 28) -> Tuple[QPoint, bool]:
-    """全应用三级光标追踪：UI Automation -> MSAA OBJID_CARET -> Win32 GetGUIThreadInfo -> 鼠标兜底。
-    返回 (浮标左上角逻辑坐标, 是否命中真实文本光标)；命中光标时紧贴光标竖线 `|` 正后方。
+def _is_valid_caret_rect(rc: Optional[Tuple[float, float, float, float]], fg_hwnd: int) -> bool:
+    """严格防漂移检测：校验光标矩形是否真实有效，过滤返回全屏/零高/宽选框或飞出前台窗口的假坐标。"""
+    if rc is None or not fg_hwnd:
+        return False
+    l, t, w, h = rc
+    # 排除 (0,0) 无效坐标、非正常行高、以及把整个文本框当光标返回的超宽矩形
+    if (abs(l) < 1.0 and abs(t) < 1.0) or h < 4.0 or h > 140.0 or w > 80.0:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        wrc = wintypes.RECT()
+        if user32.GetWindowRect(wintypes.HWND(fg_hwnd), ctypes.byref(wrc)):
+            margin = 24.0
+            if (
+                l < wrc.left - margin
+                or l > wrc.right + margin
+                or t < wrc.top - margin
+                or t > wrc.bottom + margin
+            ):
+                return False
+    except Exception:
+        pass
+    return True
+
+
+def _get_visible_kb_rect_qt() -> Optional[QRectF]:
+    """检测素玄软键盘是否正在显示；若可见则返回其 Qt 逻辑矩形。"""
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.FindWindowW(None, "XuanjinSoftKeyboardWeb")
+        if hwnd and user32.IsWindowVisible(hwnd):
+            wrc = wintypes.RECT()
+            if user32.GetWindowRect(hwnd, ctypes.byref(wrc)):
+                if (wrc.right - wrc.left) > 100 and (wrc.bottom - wrc.top) > 60:
+                    tl = _phys_to_qt_point(float(wrc.left), float(wrc.top))
+                    br = _phys_to_qt_point(float(wrc.right), float(wrc.bottom))
+                    return QRectF(tl.x(), tl.y(), max(1, br.x() - tl.x()), max(1, br.y() - tl.y()))
+    except Exception:
+        pass
+    return None
+
+
+def _get_caret_or_anchor_pos(
+    hud_w: int = 134,
+    hud_h: int = 26,
+    bar_owner: Optional[QWidget] = None,
+) -> Tuple[QPoint, str]:
+    """三级防乱飘锚定策略：
+    1. 第一优先级：有效真实文本光标正后方（通过严格防漂移校验）；
+    2. 第二优先级：若无法识别光标，且软键盘当前可见，则稳稳锚定在软键盘正上方居中；
+    3. 第三优先级：若软键盘未打开，则稳稳锚定在素玄悬浮状态栏旁。
     """
-    rc: Optional[Tuple[float, float, float, float]] = _get_caret_rect_uia()
-    if rc is None:
-        try:
-            user32 = ctypes.windll.user32
-            fg = user32.GetForegroundWindow()
-            if fg:
+    user32 = ctypes.windll.user32
+    fg = int(user32.GetForegroundWindow() or 0)
+    my_pid = os.getpid()
+    fg_is_self = False
+    if fg:
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+        fg_is_self = int(pid.value) == my_pid
+
+    # ── 第一优先级：真实文本光标（严格校验防漂移） ──
+    if fg and not fg_is_self:
+        rc = _get_caret_rect_uia()
+        if not _is_valid_caret_rect(rc, fg):
+            rc = None
+        if rc is None:
+            try:
                 tid = user32.GetWindowThreadProcessId(fg, None)
                 info = _GUITHREADINFO()
                 info.cbSize = ctypes.sizeof(_GUITHREADINFO)
@@ -1602,33 +1660,65 @@ def _get_caret_or_cursor_pos(hud_h: int = 28) -> Tuple[QPoint, bool]:
                         if user32.ClientToScreen(info.hwndCaret, ctypes.byref(pt)):
                             ch = max(14, int(info.rcCaret.bottom - info.rcCaret.top))
                             cw = max(1, int(info.rcCaret.right - info.rcCaret.left))
-                            if pt.x > 0 or pt.y > 0:
-                                rc = (float(pt.x), float(pt.y), float(cw), float(ch))
+                            cand = (float(pt.x), float(pt.y), float(cw), float(ch))
+                            if _is_valid_caret_rect(cand, fg):
+                                rc = cand
                     if info.hwndFocus:
                         focus_hwnd = info.hwndFocus
                 if rc is None:
-                    rc = _get_caret_rect_msaa(focus_hwnd) or _get_caret_rect_msaa(fg)
-        except Exception:
-            rc = None
+                    cand = _get_caret_rect_msaa(focus_hwnd) or _get_caret_rect_msaa(fg)
+                    if _is_valid_caret_rect(cand, fg):
+                        rc = cand
+            except Exception:
+                rc = None
 
-    if rc is not None:
-        l, t, w, h = rc
-        # 紧贴文字最后面光标竖线 `|` 正后方（水平留 10px 呼吸距，垂直与当前行文字中心对齐）
-        anchor_phys_x = l + max(2.0, w)
-        anchor_phys_y = t + h * 0.5
-        qpt = _phys_to_qt_point(anchor_phys_x, anchor_phys_y)
-        return QPoint(qpt.x() + 10, int(qpt.y() - hud_h * 0.5)), True
+        if rc is not None:
+            l, t, w, h = rc
+            anchor_phys_x = l + max(2.0, w)
+            anchor_phys_y = t + h * 0.5
+            qpt = _phys_to_qt_point(anchor_phys_x, anchor_phys_y)
+            return QPoint(qpt.x() + 10, int(qpt.y() - hud_h * 0.5)), "caret"
 
-    cur = QCursor.pos()
-    return QPoint(cur.x() + 14, cur.y() + 18), False
+    # ── 第二优先级：软键盘正上方居中 ──
+    kb_rect = _get_visible_kb_rect_qt()
+    if kb_rect is not None:
+        nx = int(kb_rect.center().x() - hud_w * 0.5)
+        ny = int(kb_rect.top() - hud_h - 8)
+        scr = QApplication.screenAt(QPoint(nx, int(kb_rect.top()))) or QApplication.primaryScreen()
+        if scr and ny < scr.availableGeometry().top() + 8:
+            ny = int(kb_rect.bottom() + 8)
+        return QPoint(nx, ny), "keyboard"
+
+    # ── 第三优先级：悬浮窗（素玄状态栏）旁 ──
+    if bar_owner is not None:
+        bg = bar_owner.frameGeometry()
+        side = getattr(bar_owner, "_dock_side", None)
+        is_docked = bool(getattr(bar_owner, "_is_docked", False))
+        if is_docked and side == "left":
+            return QPoint(bg.right() + 8, int(bg.center().y() - hud_h * 0.5)), "bar"
+        if is_docked and side == "right":
+            return QPoint(bg.left() - hud_w - 8, int(bg.center().y() - hud_h * 0.5)), "bar"
+        if is_docked and side == "top":
+            return QPoint(int(bg.center().x() - hud_w * 0.5), bg.bottom() + 8), "bar"
+        nx = int(bg.center().x() - hud_w * 0.5)
+        ny = int(bg.top() - hud_h - 6)
+        scr = QApplication.screenAt(bg.center()) or QApplication.primaryScreen()
+        if scr and ny < scr.availableGeometry().top() + 8:
+            ny = int(bg.bottom() + 6)
+        return QPoint(nx, ny), "bar"
+
+    scr = QApplication.primaryScreen()
+    av = scr.availableGeometry() if scr else QRectF(0, 0, 1920, 1040).toRect()
+    return QPoint(av.center().x() - hud_w // 2, av.bottom() - hud_h - 60), "fallback"
 
 
 class VoiceCaretHud(QWidget):
-    """素玄光标跟随迷你动态声纹浮标（全应用三级实时追光标、鼠标穿透、隐藏零开销）."""
+    """素玄光标跟随迷你动态声纹浮标（三级防漂移锚定：光标正后方 -> 软键盘 -> 悬浮窗）."""
 
-    def __init__(self, dn: str = "night") -> None:
+    def __init__(self, dn: str = "night", bar_owner: Optional[QWidget] = None) -> None:
         super().__init__(None)
         self._dn = dn
+        self._bar_owner = bar_owner
         self._phase = "idle"
         self._text = ""
         self._target_lvl = 0.0
@@ -1670,7 +1760,7 @@ class VoiceCaretHud(QWidget):
         self._target_lvl = max(0.0, min(1.0, float(lvl)))
 
     def _reposition(self) -> None:
-        pt, _ = _get_caret_or_cursor_pos(self.height())
+        pt, _ = _get_caret_or_anchor_pos(self.width(), self.height(), self._bar_owner)
         scr = QApplication.screenAt(pt) or QApplication.primaryScreen()
         nx, ny = pt.x(), pt.y()
         if scr:
@@ -1825,7 +1915,7 @@ class XuanjinFloatingBar(QWidget):
         lay.setSpacing(2)
 
         self._voice_active: bool = False
-        self._voice_hud = VoiceCaretHud(self._dn)
+        self._voice_hud = VoiceCaretHud(self._dn, bar_owner=self)
         self.voice_state_sig.connect(self._apply_voice_ui_state, Qt.ConnectionType.QueuedConnection)
         self.voice_level_sig.connect(self._voice_hud.set_level, Qt.ConnectionType.QueuedConnection)
         self.voice_phase_sig.connect(self._voice_hud.set_phase, Qt.ConnectionType.QueuedConnection)
