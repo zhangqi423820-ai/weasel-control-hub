@@ -1725,7 +1725,9 @@ class VoiceCaretHud(QWidget):
         self._target_lvl = 0.0
         self._bars = [0.18, 0.25, 0.32, 0.25, 0.18]
         self._tick = 0
-        self._commit_wave = 0.0  # >0 时播放成功识别流金光波扫过动画 (0 -> 1)
+        self._commit_wave = 0.0  # >0 时在原地锁定播放成功识别流金光波 (0 -> 1)
+        self._wave_locked = False
+        self._pending_hide_after_wave = False
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -1741,16 +1743,16 @@ class VoiceCaretHud(QWidget):
         self.setFixedSize(98, 26)
 
         self._anim_timer = QTimer(self)
-        self._anim_timer.setInterval(30)
+        self._anim_timer.setInterval(28)
         self._anim_timer.timeout.connect(self._step_wave)
 
         self._track_timer = QTimer(self)
-        self._track_timer.setInterval(55)
+        self._track_timer.setInterval(180)
         self._track_timer.timeout.connect(self._reposition)
 
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
-        self._hide_timer.setInterval(520)
+        self._hide_timer.setInterval(1000)
         self._hide_timer.timeout.connect(self._auto_hide)
 
     def set_theme(self, dn: str) -> None:
@@ -1761,7 +1763,9 @@ class VoiceCaretHud(QWidget):
     def set_level(self, lvl: float) -> None:
         self._target_lvl = max(0.0, min(1.0, float(lvl)))
 
-    def _reposition(self) -> None:
+    def _reposition(self, force: bool = False) -> None:
+        if self._wave_locked and not force:
+            return
         pt, _ = _get_caret_or_anchor_pos(self.width(), self.height(), self._bar_owner)
         scr = QApplication.screenAt(pt) or QApplication.primaryScreen()
         nx, ny = pt.x(), pt.y()
@@ -1769,7 +1773,8 @@ class VoiceCaretHud(QWidget):
             av = scr.availableGeometry()
             nx = max(av.left() + 8, min(nx, av.right() - self.width() - 8))
             ny = max(av.top() + 8, min(ny, av.bottom() - self.height() - 8))
-        if abs(nx - self.x()) > 1 or abs(ny - self.y()) > 1:
+        deadzone = 1 if force else 6
+        if abs(nx - self.x()) > deadzone or abs(ny - self.y()) > deadzone:
             self.move(nx, ny)
 
     def set_phase(self, phase: str, text: str = "") -> None:
@@ -1778,30 +1783,33 @@ class VoiceCaretHud(QWidget):
         self._hide_timer.stop()
         if phase == "idle":
             self._commit_wave = 0.0
+            self._wave_locked = False
+            self._pending_hide_after_wave = False
             self._anim_timer.stop()
             self._track_timer.stop()
             self.hide()
             return
-        self._reposition()
         if not self.isVisible():
+            self._reposition(force=True)
             self.show()
             apply_no_activate_style(self)
         if phase == "committed":
-            # 立即再追一次新光标，彻底消除上屏后 0.5-1s 停留延迟，并触发流金光波动画
+            # 视觉时序解耦：先原地锁死播完流金光波，光效结束瞬间再一次性跳到新文字末尾
+            self._wave_locked = True
+            self._track_timer.stop()
             self._commit_wave = 0.01
-            QTimer.singleShot(30, self._reposition)
+            self._pending_hide_after_wave = (not bool(text))
             if not self._anim_timer.isActive():
                 self._anim_timer.start()
-            if not self._track_timer.isActive():
-                self._track_timer.start()
-            if not text:
-                self._hide_timer.start()
         elif phase in ("listening", "speaking", "recognizing"):
+            if not self._wave_locked:
+                self._reposition(force=False)
+                if not self._track_timer.isActive():
+                    self._track_timer.start()
             if not self._anim_timer.isActive():
                 self._anim_timer.start()
-            if not self._track_timer.isActive():
-                self._track_timer.start()
         else:
+            self._wave_locked = False
             self._anim_timer.stop()
             self._track_timer.stop()
             self._hide_timer.start()
@@ -1810,6 +1818,8 @@ class VoiceCaretHud(QWidget):
     def _auto_hide(self) -> None:
         if self._phase in ("committed", "error", "idle"):
             self._commit_wave = 0.0
+            self._wave_locked = False
+            self._pending_hide_after_wave = False
             self._anim_timer.stop()
             self._track_timer.stop()
             self.hide()
@@ -1817,9 +1827,21 @@ class VoiceCaretHud(QWidget):
     def _step_wave(self) -> None:
         self._tick += 1
         if self._commit_wave > 0.0:
-            self._commit_wave += 0.068
+            self._commit_wave += 0.075
             if self._commit_wave >= 1.0:
+                # 流金光波播完：解除锁定，一次性干净跳到新文字末尾正后方
                 self._commit_wave = 0.0
+                self._wave_locked = False
+                if self._pending_hide_after_wave:
+                    self._pending_hide_after_wave = False
+                    self._anim_timer.stop()
+                    self._track_timer.stop()
+                    self.hide()
+                    return
+                self._reposition(force=True)
+                if self._phase in ("listening", "speaking", "recognizing", "committed"):
+                    if not self._track_timer.isActive():
+                        self._track_timer.start()
         if self._commit_wave > 0.0:
             # 成功识别瞬态流金律动波峰
             for i in range(5):

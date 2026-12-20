@@ -200,14 +200,12 @@ def type_unicode_text(text: str) -> None:
         items.append(_INPUT(type=_INPUT_KEYBOARD, u=_INPUT_U(ki=_KEYBDINPUT(wVk=0, wScan=u, dwFlags=_KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP, time=0, dwExtraInfo=0))))
     if not items:
         return
-    # 分批发送，避免长文本超出单次 SendInput 缓冲
-    chunk_sz = 120
+    # 整段一次性批量注入，避免文字分段拖沓往外跳
+    chunk_sz = 2000
     for i in range(0, len(items), chunk_sz):
         batch = items[i : i + chunk_sz]
         arr = (_INPUT * len(batch))(*batch)
         _user32.SendInput(len(batch), ctypes.byref(arr), ctypes.sizeof(_INPUT))
-        if i + chunk_sz < len(items):
-            time.sleep(0.008)
 
 
 # ── 标准 OpenAI /v1/audio/transcriptions Multipart 上传 ──────────────────────

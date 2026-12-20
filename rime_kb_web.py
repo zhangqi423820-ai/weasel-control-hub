@@ -441,11 +441,29 @@ class WebKeyboardWindow(QWidget):
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         return int(pid.value)
 
+    def _ensure_topmost(self) -> None:
+        """强制维持 Win32 HWND_TOPMOST 顶层层级且绝不抢占前台焦点。"""
+        try:
+            if not self.isVisible():
+                return
+            hwnd = int(self.winId())
+            user32.SetWindowPos(
+                wintypes.HWND(hwnd),
+                wintypes.HWND(-1),  # HWND_TOPMOST
+                0, 0, 0, 0,
+                0x0001 | 0x0002 | 0x0010,  # SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+            )
+        except Exception:
+            pass
+
     def _track_foreground_window(self) -> None:
         try:
             fg = int(user32.GetForegroundWindow())
             if fg and user32.IsWindow(fg) and self._hwnd_pid(fg) != self._my_pid:
+                changed = (fg != self._last_target_hwnd)
                 self._last_target_hwnd = fg
+                if changed and self.isVisible():
+                    self._ensure_topmost()
         except Exception:
             pass
 
@@ -488,6 +506,7 @@ class WebKeyboardWindow(QWidget):
             hwnd = int(self.winId())
             ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
             user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+            self._ensure_topmost()
         except Exception:
             pass
 
