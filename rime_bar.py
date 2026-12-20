@@ -1740,7 +1740,7 @@ class VoiceCaretHud(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.setFixedSize(98, 26)
+        self.setFixedSize(54, 22)
 
         self._anim_timer = QTimer(self)
         self._anim_timer.setInterval(28)
@@ -1866,27 +1866,30 @@ class VoiceCaretHud(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         tk = THEME_TOKENS[self._dn]
-        r = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
+        w = float(self.width())
+        h = float(self.height())
+        r = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
         path = QPainterPath()
-        path.addRoundedRect(r, 8.5, 8.5)
+        path.addRoundedRect(r, (h - 2.0) * 0.5, (h - 2.0) * 0.5)
 
         bg = QColor(tk["bg_top"])
-        bg.setAlpha(238 if self._dn == "night" else 244)
+        bg.setAlpha(238 if self._dn == "night" else 246)
         p.fillPath(path, bg)
 
-        # 成功识别动态流金光波扫过效果
         wave_active = self._commit_wave > 0.0
+        is_recog = (self._phase == "recognizing") and not wave_active
+
+        # ── 状态 3（已完成）：整颗胶囊从左向右扫过璀璨流金动态光波 ──
         if wave_active:
             p.save()
             p.setClipPath(path)
-            w = float(self.width())
-            cx = -w * 0.25 + w * 1.5 * self._commit_wave
-            bw = w * 0.55
-            grad = QLinearGradient(cx - bw * 0.5, 0.0, cx + bw * 0.5, 0.0)
+            cx_w = -w * 0.3 + w * 1.6 * self._commit_wave
+            bw = w * 0.65
+            grad = QLinearGradient(cx_w - bw * 0.5, 0.0, cx_w + bw * 0.5, 0.0)
             glow = QColor(tk["border_hi"] if self._dn == "night" else tk["accent"])
             fade = math.sin(self._commit_wave * math.pi)
             c0 = QColor(glow); c0.setAlpha(0)
-            c1 = QColor(glow); c1.setAlpha(int(115 * fade))
+            c1 = QColor(glow); c1.setAlpha(int(145 * fade))
             c2 = QColor(glow); c2.setAlpha(0)
             grad.setColorAt(0.0, c0)
             grad.setColorAt(0.5, c1)
@@ -1894,31 +1897,65 @@ class VoiceCaretHud(QWidget):
             p.fillRect(r, grad)
             p.restore()
 
-        hi = wave_active or self._phase in ("speaking", "recognizing")
-        bd = QColor(tk["border_hi"] if hi else tk["border"])
-        bd.setAlpha(235 if wave_active else (185 if hi else 135))
-        p.setPen(QPen(bd, 1.25 if wave_active else 0.95))
+        # 外框：聆听静金 / 识别呼吸微亮 / 完成高光流金
+        if wave_active:
+            bd = QColor(tk["border_hi"] if self._dn == "night" else tk["accent"])
+            bd.setAlpha(245)
+            bw_pen = 1.3
+        elif is_recog:
+            pulse = 0.5 + 0.5 * math.sin(self._tick * 0.24)
+            bd = QColor(tk["border_hi"])
+            bd.setAlpha(int(145 + 75 * pulse))
+            bw_pen = 1.1
+        else:
+            hi = self._phase == "speaking"
+            bd = QColor(tk["border_hi"] if hi else tk["border"])
+            bd.setAlpha(190 if hi else 140)
+            bw_pen = 0.95
+        p.setPen(QPen(bd, bw_pen))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawPath(path)
 
-        # 左侧 5 根实时跳动流金声纹竖条
-        bar_c = QColor(tk["border_hi"] if (wave_active and self._dn == "night") else tk["accent"])
-        bar_c.setAlpha(255 if wave_active else (235 if hi else 165))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(bar_c)
-        cy = self.height() * 0.5
-        for i, h_norm in enumerate(self._bars):
-            bh = max(3.0, 13.5 * h_norm)
-            bx = 11.0 + i * 4.2
-            p.drawRoundedRect(QRectF(bx, cy - bh * 0.5, 2.0, bh), 1.0, 1.0)
+        cx = w * 0.5
+        cy = h * 0.5
+        gold = QColor(tk["border_hi"] if (wave_active and self._dn == "night") else tk["accent"])
 
-        # 右侧精炼状态字（不再显示「已上屏 · xxx」多余文字）
-        disp = self._text if self._phase == "error" else ("识别中" if self._phase == "recognizing" else "聆听中")
-        txt_c = QColor(tk["key_fg"] if self._phase != "error" else tk["seal"])
-        p.setPen(txt_c)
-        f = QFont("LXGW WenKai", 9)
-        p.setFont(f)
-        p.drawText(QRectF(36.0, 0.0, self.width() - 42.0, self.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, disp)
+        if wave_active:
+            # 已完成：流金光波 + 居中清透鎏金对勾（零文字）
+            fade = math.sin(self._commit_wave * math.pi)
+            chk_c = QColor(gold)
+            chk_c.setAlpha(max(95, min(255, int(130 + 125 * fade))))
+            p.setPen(QPen(chk_c, 1.85, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.drawPolyline([
+                QPointF(cx - 5.2, cy + 0.3),
+                QPointF(cx - 1.4, cy + 4.0),
+                QPointF(cx + 5.6, cy - 3.6),
+            ])
+        elif is_recog:
+            # 识别中：3 颗流金光珠波浪追逐律动（零文字）
+            p.setPen(Qt.PenStyle.NoPen)
+            for i in range(3):
+                ph = self._tick * 0.28 - i * 1.15
+                v = 0.5 + 0.5 * math.sin(ph)
+                dc = QColor(gold)
+                dc.setAlpha(int(95 + 160 * v))
+                rad = 1.7 + 0.85 * v
+                dx = cx + (i - 1) * 9.0
+                dy = cy - 1.6 * math.sin(ph)
+                p.setBrush(dc)
+                p.drawEllipse(QPointF(dx, dy), rad, rad)
+        else:
+            # 聆听中：居中 5 根随人声音量实时跳动的流金声纹竖条（零文字）
+            bar_c = QColor(gold)
+            bar_c.setAlpha(235 if self._phase == "speaking" else 175)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(bar_c)
+            spacing = 5.4
+            start_x = cx - spacing * 2.0 - 1.0
+            for i, h_norm in enumerate(self._bars):
+                bh = max(3.0, 12.0 * h_norm)
+                bx = start_x + i * spacing
+                p.drawRoundedRect(QRectF(bx, cy - bh * 0.5, 2.1, bh), 1.05, 1.05)
 
 
 # ── 素玄桌面悬浮状态栏 ───────────────────────────────────────────────────────
