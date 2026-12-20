@@ -1429,9 +1429,39 @@ _IID_IUIAutomationTextPattern2 = _make_guid("506A921A-FCC9-409F-B23B-37EB7410687
 _IID_IAccessible = _make_guid("618736E0-3C3D-11CF-810C-00AA00389B71")
 _UIA_TextPattern2Id = 10024
 _UIA_TextPatternId = 10014
+_UIA_NON_TEXT_CONTROL_TYPES = frozenset({
+    50000,  # Button
+    50005,  # Hyperlink
+    50006,  # Image
+    50007,  # ListItem
+    50011,  # MenuItem
+    50014,  # ScrollBar
+    50019,  # TabItem
+    50021,  # ToolBar
+    50032,  # Window
+    50037,  # TitleBar
+})
 _OBJID_CARET = -8
 _UIA_INSTANCE: Optional[ctypes.c_void_p] = None
 _UIA_INIT_DONE = False
+
+_u32_caret = ctypes.windll.user32
+_u32_caret.GetForegroundWindow.argtypes = []
+_u32_caret.GetForegroundWindow.restype = wintypes.HWND
+_u32_caret.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+_u32_caret.GetWindowThreadProcessId.restype = wintypes.DWORD
+_u32_caret.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+_u32_caret.GetWindowRect.restype = wintypes.BOOL
+_u32_caret.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+_u32_caret.GetClientRect.restype = wintypes.BOOL
+_u32_caret.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.POINTER(_GUITHREADINFO)]
+_u32_caret.GetGUIThreadInfo.restype = wintypes.BOOL
+_u32_caret.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+_u32_caret.ClientToScreen.restype = wintypes.BOOL
+_u32_caret.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+_u32_caret.FindWindowW.restype = wintypes.HWND
+_u32_caret.IsWindowVisible.argtypes = [wintypes.HWND]
+_u32_caret.IsWindowVisible.restype = wintypes.BOOL
 
 
 def _com_vcall(ptr: ctypes.c_void_p, idx: int, restype, *args_spec):
@@ -1527,11 +1557,23 @@ def _extract_rect_from_uia_range(tr: ctypes.c_void_p) -> Optional[Tuple[float, f
             if _oleaut32.SafeArrayAccessData(psa, ctypes.byref(pdata)) == 0 and pdata.value:
                 try:
                     arr = ctypes.cast(pdata, ctypes.POINTER(ctypes.c_double))
-                    # 取最后一个矩形（选区或文本末尾即光标竖线位置）
-                    base = cnt - 4
-                    l, t, w, h = float(arr[base]), float(arr[base + 1]), float(arr[base + 2]), float(arr[base + 3])
-                    if (l != 0.0 or t != 0.0) and h > 2.0:
-                        return (l, t, w, h)
+                    # 从末尾向前筛选最后一个有限、非负宽且高度合理的矩形（兼容换行光标）
+                    last_valid: Optional[Tuple[float, float, float, float]] = None
+                    for base in range((cnt // 4) * 4 - 4, -1, -4):
+                        l = float(arr[base])
+                        t = float(arr[base + 1])
+                        w = float(arr[base + 2])
+                        h = float(arr[base + 3])
+                        if not (math.isfinite(l) and math.isfinite(t) and math.isfinite(w) and math.isfinite(h)):
+                            continue
+                        if (abs(l) < 1.0 and abs(t) < 1.0) or w < 0.0 or h <= 2.0:
+                            continue
+                        cand = (l, t, w, h)
+                        if w <= 80.0 and h <= 140.0:
+                            return cand
+                        if last_valid is None:
+                            last_valid = cand
+                    return last_valid
                 finally:
                     _oleaut32.SafeArrayUnaccessData(psa)
     finally:
@@ -1539,16 +1581,62 @@ def _extract_rect_from_uia_range(tr: ctypes.c_void_p) -> Optional[Tuple[float, f
     return None
 
 
-def _get_caret_rect_uia() -> Optional[Tuple[float, float, float, float]]:
-    """一级追踪：Windows UI Automation（原生支持 Win11 记事本、Chrome/Edge、VS Code、Electron、Office、微信等）."""
+def _get_uia_elem_bounds(elem: ctypes.c_void_p) -> Optional[Tuple[float, float, float, float]]:
+    """读取 UIA 焦点元素的物理像素边界矩形 (left, top, width, height)。"""
+    try:
+        erc = wintypes.RECT()
+        # IUIAutomationElement::get_CurrentBoundingRectangle = vtable index 43
+        if _com_vcall(elem, 43, ctypes.c_long, (ctypes.POINTER(wintypes.RECT), ctypes.byref(erc))) == 0:
+            ew = float(erc.right - erc.left)
+            eh = float(erc.bottom - erc.top)
+            if ew >= 20.0 and eh >= 12.0:
+                return (float(erc.left), float(erc.top), ew, eh)
+    except Exception:
+        pass
+    return None
+
+
+def _get_caret_rect_uia(
+    expected_pid: int = 0,
+) -> Tuple[Optional[Tuple[float, float, float, float]], Optional[Tuple[float, float, float, float]], bool]:
+    """一级追踪：Windows UI Automation（原生支持 Win11 记事本、Chrome/Edge、VS Code、Electron/QQ、Office、微信等）.
+    返回 (caret_rect, elem_rect, rejected_inactive)。
+    """
     uia = _get_uia_instance()
     if not uia:
-        return None
+        return (None, None, False)
     elem = ctypes.c_void_p()
+    elem_rect: Optional[Tuple[float, float, float, float]] = None
+    rejected_inactive = False
     try:
         # IUIAutomation::GetFocusedElement = vtable index 8
         if _com_vcall(uia, 8, ctypes.c_long, (ctypes.POINTER(ctypes.c_void_p), ctypes.byref(elem))) != 0 or not elem.value:
-            return None
+            return (None, None, False)
+
+        # 过滤跨进程残留焦点元素
+        if expected_pid > 0:
+            elem_pid = ctypes.c_int(0)
+            # IUIAutomationElement::get_CurrentProcessId = vtable index 20
+            if _com_vcall(elem, 20, ctypes.c_long, (ctypes.POINTER(ctypes.c_int), ctypes.byref(elem_pid))) == 0:
+                if elem_pid.value > 0 and elem_pid.value != expected_pid:
+                    return (None, None, False)
+
+        # 过滤明确非键盘焦点的瞬态节点
+        has_kb_focus = wintypes.BOOL(1)
+        # IUIAutomationElement::get_CurrentHasKeyboardFocus = vtable index 26
+        if _com_vcall(elem, 26, ctypes.c_long, (ctypes.POINTER(wintypes.BOOL), ctypes.byref(has_kb_focus))) == 0:
+            if not has_kb_focus.value:
+                return (None, None, False)
+
+        # 过滤按钮、图标、工具栏、窗口标题栏等明显非输入控件
+        ctrl_type = ctypes.c_int(0)
+        # IUIAutomationElement::get_CurrentControlType = vtable index 21
+        if _com_vcall(elem, 21, ctypes.c_long, (ctypes.POINTER(ctypes.c_int), ctypes.byref(ctrl_type))) == 0:
+            if ctrl_type.value in _UIA_NON_TEXT_CONTROL_TYPES:
+                return (None, None, False)
+
+        elem_rect = _get_uia_elem_bounds(elem)
+
         # 1a. IUIAutomationElement::GetCurrentPatternAs (vtable[14]) -> TextPattern2::GetCaretRange (vtable[10])
         pat2 = ctypes.c_void_p()
         if _com_vcall(
@@ -1560,15 +1648,28 @@ def _get_caret_rect_uia() -> Optional[Tuple[float, float, float, float]]:
             try:
                 is_active = wintypes.BOOL(0)
                 tr = ctypes.c_void_p()
-                if _com_vcall(pat2, 10, ctypes.c_long, (ctypes.POINTER(wintypes.BOOL), ctypes.byref(is_active)), (ctypes.POINTER(ctypes.c_void_p), ctypes.byref(tr))) == 0 and tr.value:
-                    try:
-                        rc = _extract_rect_from_uia_range(tr)
-                        if rc:
-                            return rc
-                    finally:
-                        _com_release(tr)
+                hr_caret = _com_vcall(
+                    pat2, 10, ctypes.c_long,
+                    (ctypes.POINTER(wintypes.BOOL), ctypes.byref(is_active)),
+                    (ctypes.POINTER(ctypes.c_void_p), ctypes.byref(tr)),
+                )
+                if hr_caret == 0:
+                    if not is_active.value:
+                        # 明确告知光标非激活（典型于 QQ/Electron 回车清空重绘瞬间），不再回退同元素旧选区
+                        rejected_inactive = True
+                        if tr.value:
+                            _com_release(tr)
+                        return (None, elem_rect, True)
+                    if tr.value:
+                        try:
+                            rc = _extract_rect_from_uia_range(tr)
+                            if rc:
+                                return (rc, elem_rect, False)
+                        finally:
+                            _com_release(tr)
             finally:
                 _com_release(pat2)
+
         # 1b. IUIAutomationElement::GetCurrentPatternAs (vtable[14]) -> TextPattern::GetSelection (vtable[5])
         pat1 = ctypes.c_void_p()
         if _com_vcall(
@@ -1588,7 +1689,7 @@ def _get_caret_rect_uia() -> Optional[Tuple[float, float, float, float]]:
                                 try:
                                     rc = _extract_rect_from_uia_range(tr)
                                     if rc:
-                                        return rc
+                                        return (rc, elem_rect, False)
                                 finally:
                                     _com_release(tr)
                     finally:
@@ -1596,10 +1697,10 @@ def _get_caret_rect_uia() -> Optional[Tuple[float, float, float, float]]:
             finally:
                 _com_release(pat1)
     except Exception:
-        return None
+        return (None, elem_rect, rejected_inactive)
     finally:
         _com_release(elem)
-    return None
+    return (None, elem_rect, rejected_inactive)
 
 
 def _get_caret_rect_msaa(hwnd: int) -> Optional[Tuple[float, float, float, float]]:
@@ -1648,39 +1749,105 @@ def _phys_to_qt_point(px: float, py: float) -> QPoint:
     return QPoint(int(round(px / dpr)), int(round(py / dpr)))
 
 
-def _is_valid_caret_rect(rc: Optional[Tuple[float, float, float, float]], fg_hwnd: int) -> bool:
-    """严格防漂移检测：校验光标矩形是否真实有效，过滤返回全屏/零高/宽选框或飞出前台窗口的假坐标。"""
+def _is_valid_caret_rect(
+    rc: Optional[Tuple[float, float, float, float]],
+    fg_hwnd: int,
+    elem_rect: Optional[Tuple[float, float, float, float]] = None,
+    fg_rect: Optional[Tuple[int, int, int, int]] = None,
+) -> bool:
+    """严格防漂移检测：校验光标矩形是否真实有效，过滤返回全屏/零高/宽选框、飞出窗口或越出焦点输入框的假坐标。"""
     if rc is None or not fg_hwnd:
         return False
     l, t, w, h = rc
-    # 排除 (0,0) 无效坐标、非正常行高、以及把整个文本框当光标返回的超宽矩形
-    if (abs(l) < 1.0 and abs(t) < 1.0) or h < 4.0 or h > 140.0 or w > 80.0:
+    if not (math.isfinite(l) and math.isfinite(t) and math.isfinite(w) and math.isfinite(h)):
         return False
-    try:
-        user32 = ctypes.windll.user32
-        wrc = wintypes.RECT()
-        if user32.GetWindowRect(wintypes.HWND(fg_hwnd), ctypes.byref(wrc)):
-            margin = 24.0
+    # 排除 (0,0) 无效坐标、负宽、非正常行高、以及把整个文本框当光标返回的超宽矩形
+    if (abs(l) < 1.0 and abs(t) < 1.0) or w < 0.0 or h < 4.0 or h > 140.0 or w > 80.0:
+        return False
+    if elem_rect is not None:
+        el, et, ew, eh = elem_rect
+        if ew >= 20.0 and eh >= 12.0:
+            # 焦点输入元素边界校验（挡住工具栏/时钟图标/侧边栏分割线等越界假矩形）
             if (
-                l < wrc.left - margin
-                or l > wrc.right + margin
-                or t < wrc.top - margin
-                or t > wrc.bottom + margin
+                l < el - 8.0
+                or l > el + ew + 4.0
+                or (l + w) > el + ew + 10.0
+                or t < et - 4.0
+                or t > et + eh + 4.0
+                or (t + h) > et + eh + 16.0
             ):
                 return False
+    try:
+        if fg_rect is not None:
+            wl, wt, wr, wb = fg_rect
+        else:
+            wrc = wintypes.RECT()
+            if not _u32_caret.GetWindowRect(wintypes.HWND(fg_hwnd), ctypes.byref(wrc)):
+                return True
+            wl, wt, wr, wb = int(wrc.left), int(wrc.top), int(wrc.right), int(wrc.bottom)
+        margin = 24.0
+        if l < wl - margin or l > wr + margin or t < wt - margin or t > wb + margin:
+            return False
     except Exception:
         pass
     return True
 
 
+def _is_suspicious_top_right_caret(
+    rc: Tuple[float, float, float, float],
+    elem_rect: Optional[Tuple[float, float, float, float]],
+    prev_rc: Optional[Tuple[float, float, float, float]] = None,
+) -> bool:
+    """拦截 Electron/QQ 回车清空输入框后偶发的“宽输入框极端右上角”假光标跳变。
+    - 仅作用于宽多行输入框（w >= 200 且 h >= 36），不影响单行搜索框/地址栏；
+    - 正常逐字打字逼近右边缘（prev_rc 与当前水平距离 <= 140px）正常放行。
+    """
+    if elem_rect is None:
+        return False
+    el, et, ew, eh = elem_rect
+    if ew < 200.0 or eh < 36.0:
+        return False
+    l, t, w, _h = rc
+    anchor_x = l + max(2.0, w)
+    near_right = anchor_x >= (el + ew - 28.0)
+    near_top = t <= (et + 28.0)
+    if not (near_right and near_top):
+        return False
+    if prev_rc is not None:
+        pl, pt, pw, _ph = prev_rc
+        prev_anchor_x = pl + max(2.0, pw)
+        if abs(anchor_x - prev_anchor_x) <= 160.0 and abs(t - pt) <= 32.0:
+            return False
+    return True
+
+
+def _get_window_rect_tuple(hwnd: int) -> Optional[Tuple[int, int, int, int]]:
+    try:
+        wrc = wintypes.RECT()
+        if hwnd and _u32_caret.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(wrc)):
+            return (int(wrc.left), int(wrc.top), int(wrc.right), int(wrc.bottom))
+    except Exception:
+        pass
+    return None
+
+
+def _rects_close(
+    a: Optional[Tuple[int, int, int, int]],
+    b: Optional[Tuple[int, int, int, int]],
+    tol: int = 12,
+) -> bool:
+    if a is None or b is None:
+        return False
+    return all(abs(a[i] - b[i]) <= tol for i in range(4))
+
+
 def _get_visible_kb_rect_qt() -> Optional[QRectF]:
     """检测素玄软键盘是否正在显示；若可见则返回其 Qt 逻辑矩形。"""
     try:
-        user32 = ctypes.windll.user32
-        hwnd = user32.FindWindowW(None, "XuanjinSoftKeyboardWeb")
-        if hwnd and user32.IsWindowVisible(hwnd):
+        hwnd = _u32_caret.FindWindowW(None, "XuanjinSoftKeyboardWeb")
+        if hwnd and _u32_caret.IsWindowVisible(hwnd):
             wrc = wintypes.RECT()
-            if user32.GetWindowRect(hwnd, ctypes.byref(wrc)):
+            if _u32_caret.GetWindowRect(hwnd, ctypes.byref(wrc)):
                 if (wrc.right - wrc.left) > 100 and (wrc.bottom - wrc.top) > 60:
                     tl = _phys_to_qt_point(float(wrc.left), float(wrc.top))
                     br = _phys_to_qt_point(float(wrc.right), float(wrc.bottom))
@@ -1690,50 +1857,63 @@ def _get_visible_kb_rect_qt() -> Optional[QRectF]:
     return None
 
 
-def _get_caret_or_anchor_pos(
+def _resolve_caret_anchor(
     hud_w: int = 38,
     hud_h: int = 14,
     bar_owner: Optional[QWidget] = None,
-) -> Tuple[QPoint, str]:
+    prev_caret_rc: Optional[Tuple[float, float, float, float]] = None,
+    prev_elem_rect: Optional[Tuple[float, float, float, float]] = None,
+    prev_fg: int = 0,
+    prev_fg_rect: Optional[Tuple[int, int, int, int]] = None,
+) -> Tuple[QPoint, str, int, Optional[Tuple[int, int, int, int]], Optional[Tuple[float, float, float, float]], Optional[Tuple[float, float, float, float]]]:
     """三级防乱飘锚定策略：
-    1. 第一优先级：有效真实文本光标正后方（通过严格防漂移校验）；
+    1. 第一优先级：有效真实文本光标正后方（校验 is_active、控件类型、元素边界与极端右上角异常跳变）；
     2. 第二优先级：若无法识别光标，且软键盘当前可见，则稳稳锚定在软键盘正上方居中；
     3. 第三优先级：若软键盘未打开，则稳稳锚定在素玄悬浮状态栏旁。
     """
-    user32 = ctypes.windll.user32
-    fg = int(user32.GetForegroundWindow() or 0)
+    fg = int(_u32_caret.GetForegroundWindow() or 0)
+    fg_pid = 0
+    fg_rect: Optional[Tuple[int, int, int, int]] = None
     my_pid = os.getpid()
     fg_is_self = False
     if fg:
         pid = wintypes.DWORD(0)
-        user32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
-        fg_is_self = int(pid.value) == my_pid
+        _u32_caret.GetWindowThreadProcessId(wintypes.HWND(fg), ctypes.byref(pid))
+        fg_pid = int(pid.value)
+        fg_is_self = fg_pid == my_pid
+        fg_rect = _get_window_rect_tuple(fg)
+
+    same_fg = bool(fg and prev_fg and fg == prev_fg and _rects_close(fg_rect, prev_fg_rect))
+    eff_prev_rc = prev_caret_rc if same_fg else None
 
     # ── 第一优先级：真实文本光标（严格校验防漂移） ──
     if fg and not fg_is_self:
-        rc = _get_caret_rect_uia()
-        if not _is_valid_caret_rect(rc, fg):
+        rc, elem_rect, rejected_inactive = _get_caret_rect_uia(expected_pid=fg_pid)
+        bound_elem = elem_rect if elem_rect is not None else (prev_elem_rect if same_fg else None)
+        if not _is_valid_caret_rect(rc, fg, elem_rect=elem_rect, fg_rect=fg_rect):
+            rc = None
+        elif _is_suspicious_top_right_caret(rc, bound_elem, eff_prev_rc):
             rc = None
         if rc is None:
             try:
-                tid = user32.GetWindowThreadProcessId(fg, None)
+                tid = _u32_caret.GetWindowThreadProcessId(wintypes.HWND(fg), None)
                 info = _GUITHREADINFO()
                 info.cbSize = ctypes.sizeof(_GUITHREADINFO)
                 focus_hwnd = fg
-                if tid and user32.GetGUIThreadInfo(tid, ctypes.byref(info)):
+                if tid and _u32_caret.GetGUIThreadInfo(tid, ctypes.byref(info)):
                     if info.hwndCaret:
                         pt = wintypes.POINT(info.rcCaret.left, info.rcCaret.top)
-                        if user32.ClientToScreen(info.hwndCaret, ctypes.byref(pt)):
+                        if _u32_caret.ClientToScreen(info.hwndCaret, ctypes.byref(pt)):
                             ch = max(14, int(info.rcCaret.bottom - info.rcCaret.top))
                             cw = max(1, int(info.rcCaret.right - info.rcCaret.left))
                             cand = (float(pt.x), float(pt.y), float(cw), float(ch))
-                            if _is_valid_caret_rect(cand, fg):
+                            if _is_valid_caret_rect(cand, fg, elem_rect=elem_rect, fg_rect=fg_rect) and not _is_suspicious_top_right_caret(cand, bound_elem, eff_prev_rc):
                                 rc = cand
                     if info.hwndFocus:
-                        focus_hwnd = info.hwndFocus
-                if rc is None:
+                        focus_hwnd = int(info.hwndFocus)
+                if rc is None and not rejected_inactive:
                     cand = _get_caret_rect_msaa(focus_hwnd) or _get_caret_rect_msaa(fg)
-                    if _is_valid_caret_rect(cand, fg):
+                    if _is_valid_caret_rect(cand, fg, elem_rect=elem_rect, fg_rect=fg_rect) and not _is_suspicious_top_right_caret(cand, bound_elem, eff_prev_rc):
                         rc = cand
             except Exception:
                 rc = None
@@ -1749,7 +1929,7 @@ def _get_caret_or_anchor_pos(
             if scr and ny < scr.availableGeometry().top() + 4:
                 dpr = max(1.0, float(scr.devicePixelRatio()))
                 ny = int(qpt.y() + max(14, int(round(h / dpr))) + 2)
-            return QPoint(nx, ny), "caret"
+            return (QPoint(nx, ny), "caret", fg, fg_rect, rc, elem_rect or (prev_elem_rect if same_fg else None))
 
     # ── 第二优先级：软键盘正上方居中 ──
     kb_rect = _get_visible_kb_rect_qt()
@@ -1759,7 +1939,7 @@ def _get_caret_or_anchor_pos(
         scr = QApplication.screenAt(QPoint(nx, int(kb_rect.top()))) or QApplication.primaryScreen()
         if scr and ny < scr.availableGeometry().top() + 8:
             ny = int(kb_rect.bottom() + 8)
-        return QPoint(nx, ny), "keyboard"
+        return (QPoint(nx, ny), "keyboard", fg, fg_rect, None, None)
 
     # ── 第三优先级：悬浮窗（素玄状态栏）旁 ──
     if bar_owner is not None:
@@ -1767,21 +1947,30 @@ def _get_caret_or_anchor_pos(
         side = getattr(bar_owner, "_dock_side", None)
         is_docked = bool(getattr(bar_owner, "_is_docked", False))
         if is_docked and side == "left":
-            return QPoint(bg.right() + 8, int(bg.center().y() - hud_h * 0.5)), "bar"
+            return (QPoint(bg.right() + 8, int(bg.center().y() - hud_h * 0.5)), "bar", fg, fg_rect, None, None)
         if is_docked and side == "right":
-            return QPoint(bg.left() - hud_w - 8, int(bg.center().y() - hud_h * 0.5)), "bar"
+            return (QPoint(bg.left() - hud_w - 8, int(bg.center().y() - hud_h * 0.5)), "bar", fg, fg_rect, None, None)
         if is_docked and side == "top":
-            return QPoint(int(bg.center().x() - hud_w * 0.5), bg.bottom() + 8), "bar"
+            return (QPoint(int(bg.center().x() - hud_w * 0.5), bg.bottom() + 8), "bar", fg, fg_rect, None, None)
         nx = int(bg.center().x() - hud_w * 0.5)
         ny = int(bg.top() - hud_h - 6)
         scr = QApplication.screenAt(bg.center()) or QApplication.primaryScreen()
         if scr and ny < scr.availableGeometry().top() + 8:
             ny = int(bg.bottom() + 6)
-        return QPoint(nx, ny), "bar"
+        return (QPoint(nx, ny), "bar", fg, fg_rect, None, None)
 
     scr = QApplication.primaryScreen()
     av = scr.availableGeometry() if scr else QRectF(0, 0, 1920, 1040).toRect()
-    return QPoint(av.center().x() - hud_w // 2, av.bottom() - hud_h - 60), "fallback"
+    return (QPoint(av.center().x() - hud_w // 2, av.bottom() - hud_h - 60), "fallback", fg, fg_rect, None, None)
+
+
+def _get_caret_or_anchor_pos(
+    hud_w: int = 38,
+    hud_h: int = 14,
+    bar_owner: Optional[QWidget] = None,
+) -> Tuple[QPoint, str]:
+    pt, src, _fg, _fgr, _rc, _er = _resolve_caret_anchor(hud_w, hud_h, bar_owner)
+    return pt, src
 
 
 class VoiceCaretHud(QWidget):
@@ -1799,6 +1988,11 @@ class VoiceCaretHud(QWidget):
         self._commit_wave = 0.0  # >0 时在原地锁定播放成功识别流金光波 (0 -> 1)
         self._wave_locked = False
         self._pending_hide_after_wave = False
+        self._last_caret_pt: Optional[QPoint] = None
+        self._last_caret_fg: int = 0
+        self._last_caret_fg_rect: Optional[Tuple[int, int, int, int]] = None
+        self._last_caret_rc: Optional[Tuple[float, float, float, float]] = None
+        self._last_elem_rect: Optional[Tuple[float, float, float, float]] = None
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -1834,10 +2028,42 @@ class VoiceCaretHud(QWidget):
     def set_level(self, lvl: float) -> None:
         self._target_lvl = max(0.0, min(1.0, float(lvl)))
 
+    def _clear_caret_memory(self) -> None:
+        self._last_caret_pt = None
+        self._last_caret_fg = 0
+        self._last_caret_fg_rect = None
+        self._last_caret_rc = None
+        self._last_elem_rect = None
+
     def _reposition(self, force: bool = False) -> None:
         if self._wave_locked and not force:
             return
-        pt, _ = _get_caret_or_anchor_pos(self.width(), self.height(), self._bar_owner)
+        pt, src, fg, fg_rect, rc, elem_rect = _resolve_caret_anchor(
+            self.width(),
+            self.height(),
+            self._bar_owner,
+            prev_caret_rc=self._last_caret_rc,
+            prev_elem_rect=self._last_elem_rect,
+            prev_fg=self._last_caret_fg,
+            prev_fg_rect=self._last_caret_fg_rect,
+        )
+        if src == "caret" and rc is not None:
+            self._last_caret_pt = QPoint(pt)
+            self._last_caret_fg = fg
+            self._last_caret_fg_rect = fg_rect
+            self._last_caret_rc = rc
+            self._last_elem_rect = elem_rect
+        elif (
+            self._last_caret_pt is not None
+            and fg
+            and fg == self._last_caret_fg
+            and _rects_close(fg_rect, self._last_caret_fg_rect)
+        ):
+            # 同一窗口且未移动时（例如 QQ 回车清空输入框瞬间无有效激活光标），稳稳保持上一处有效光标位置
+            pt = QPoint(self._last_caret_pt)
+        elif fg != self._last_caret_fg or not _rects_close(fg_rect, self._last_caret_fg_rect):
+            self._clear_caret_memory()
+
         scr = QApplication.screenAt(pt) or QApplication.primaryScreen()
         nx, ny = pt.x(), pt.y()
         if scr:
@@ -1856,6 +2082,7 @@ class VoiceCaretHud(QWidget):
             self._commit_wave = 0.0
             self._wave_locked = False
             self._pending_hide_after_wave = False
+            self._clear_caret_memory()
             self._anim_timer.stop()
             self._track_timer.stop()
             self.hide()
@@ -3410,6 +3637,20 @@ def main() -> int:
         assert len(kb._keys) == 68, f"Expected 68 keys, got {len(kb._keys)}"
         wav = _synth_thock_wav()
         assert len(wav) > 500, "Sound synth failed"
+        # 光标防漂移回归校验（针对 QQ/Electron 回车清空后的越界/右上角假光标）
+        fake_fg_rect = (350, 135, 1356, 932)
+        fake_elem = (370.0, 720.0, 800.0, 150.0)
+        assert _is_valid_caret_rect((420.0, 760.0, 2.0, 20.0), 1, elem_rect=fake_elem, fg_rect=fake_fg_rect)
+        assert not _is_valid_caret_rect((1170.0, 680.0, 2.0, 20.0), 1, elem_rect=fake_elem, fg_rect=fake_fg_rect)
+        assert not _is_valid_caret_rect((float("nan"), 760.0, 2.0, 20.0), 1, elem_rect=fake_elem, fg_rect=fake_fg_rect)
+        assert not _is_valid_caret_rect((420.0, 760.0, -3.0, 20.0), 1, elem_rect=fake_elem, fg_rect=fake_fg_rect)
+        assert not _is_valid_caret_rect((420.0, 760.0, 120.0, 20.0), 1, elem_rect=fake_elem, fg_rect=fake_fg_rect)
+        assert _is_suspicious_top_right_caret((1166.0, 724.0, 2.0, 20.0), fake_elem, (420.0, 760.0, 2.0, 20.0))
+        assert _is_suspicious_top_right_caret((1166.0, 724.0, 2.0, 20.0), fake_elem, None)
+        assert not _is_suspicious_top_right_caret((1166.0, 724.0, 2.0, 20.0), fake_elem, (1100.0, 724.0, 2.0, 20.0))
+        assert not _is_suspicious_top_right_caret((1166.0, 780.0, 2.0, 20.0), fake_elem, (420.0, 780.0, 2.0, 20.0))
+        assert not _is_suspicious_top_right_caret((660.0, 102.0, 2.0, 20.0), (370.0, 100.0, 300.0, 28.0), None)
+        _get_caret_rect_uia(expected_pid=0)
         bar.close()
         kb.close()
         print("BAR_V4_SELF_TEST_OK")
