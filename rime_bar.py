@@ -2569,9 +2569,9 @@ class XuanjinFloatingBar(QWidget):
         txt = (msg or "").strip()
         if not txt or txt.startswith("已上屏"):
             return
-        is_err = not ("剪贴板" in txt)
+        is_err = not ("剪贴板" in txt or "已自动轮切" in txt)
         self._voice_toast.set_theme(self._dn)
-        self._voice_toast.show_message(txt, is_error=is_err, duration_ms=4600 if is_err else 3600)
+        self._voice_toast.show_message(txt, is_error=is_err, duration_ms=4600 if is_err else 4200)
 
     def _step_dock_voice_anim(self) -> None:
         self._dock_voice_tick += 1

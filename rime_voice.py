@@ -355,20 +355,41 @@ def _build_multipart(fields: Dict[str, str], file_field: str, filename: str, mim
     return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
 
-def transcribe_wav_bytes(wav_bytes: bytes, provider: Optional[str] = None, timeout: float = 35.0) -> Tuple[bool, str]:
-    cfg = resolve_asr_config(provider)
-    base_url = cfg["base_url"]
-    model = cfg["model"]
-    api_key = cfg["api_key"]
-    if not base_url:
-        return False, "未配置语音识别 API 地址"
-    if not api_key and cfg["provider"] != "custom":
-        return False, f"未配置 {cfg['label']} API Key"
+def _is_rotatable_key_error(code: int, detail: str) -> bool:
+    """判断是否属于当前账号/Key 级别的失败（额度耗尽、密钥失效、限流、无权限），适合自动轮切下一个预设 Key。"""
+    low = (detail or "").lower()
+    if code in (401, 402, 403, 429):
+        return True
+    if any(k in low for k in ("insufficient", "quota", "balance", "credit", "billing", "arrearage", "余额", "欠费", "额度")):
+        return True
+    return False
 
-    fields: Dict[str, str] = {"model": model, "response_format": "json", "language": "zh"}
-    if cfg.get("prompt"):
-        fields["prompt"] = cfg["prompt"]
-    body, content_type = _build_multipart(fields, "file", "speech.wav", "audio/wav", wav_bytes)
+
+def _short_rotate_reason(code: int, detail: str) -> str:
+    low = (detail or "").lower()
+    if code == 402 or any(k in low for k in ("insufficient", "quota", "balance", "credit", "billing", "arrearage", "余额", "欠费", "额度")):
+        return "额度不足"
+    if code == 401:
+        return "密钥无效"
+    if code == 403:
+        return "账号受限"
+    if code == 429:
+        return "触发限流"
+    return f"异常(HTTP {code})"
+
+
+def _post_transcribe_once(
+    base_url: str,
+    body: bytes,
+    content_type: str,
+    api_key: str,
+    provider: str,
+    label: str,
+    timeout: float,
+) -> Tuple[bool, str, bool, str]:
+    """执行单 Key 的识别请求（含临时网络/5xx 1次自动重试）。
+    返回: (ok, text_or_friendly_err, rotatable_key_err, short_reason)
+    """
     headers = {
         "Content-Type": content_type,
         "Accept": "application/json",
@@ -378,6 +399,8 @@ def transcribe_wav_bytes(wav_bytes: bytes, provider: Optional[str] = None, timeo
         headers["Authorization"] = f"Bearer {api_key}"
 
     last_err = ""
+    last_rotatable = False
+    last_short = ""
     for attempt in range(2):
         req = urllib.request.Request(base_url, data=body, headers=headers, method="POST")
         try:
@@ -388,35 +411,107 @@ def transcribe_wav_bytes(wav_bytes: bytes, provider: Optional[str] = None, timeo
                 text = str(parsed.get("text") or parsed.get("transcript") or "").strip()
             except json.JSONDecodeError:
                 text = raw.strip()
-            return True, text
+            return True, text, False, ""
         except urllib.error.HTTPError as he:
             detail = ""
             try:
                 detail = he.read().decode("utf-8", errors="replace")[:260]
             except Exception:
                 detail = str(he)
-            friendly, retryable = _classify_asr_http_error(int(he.code), detail, cfg["label"])
-            _log_voice_error(f"provider={cfg['provider']} attempt={attempt + 1} HTTP {he.code}: {detail}")
+            code = int(he.code)
+            friendly, retryable = _classify_asr_http_error(code, detail, label)
+            _log_voice_error(f"provider={provider} attempt={attempt + 1} HTTP {code}: {detail}")
             last_err = friendly
+            last_rotatable = _is_rotatable_key_error(code, detail)
+            last_short = _short_rotate_reason(code, detail)
             if retryable and attempt == 0:
                 time.sleep(0.6)
                 continue
-            return False, friendly
+            return False, friendly, last_rotatable, last_short
         except Exception as exc:
-            friendly, retryable = _classify_asr_network_error(exc, cfg["label"])
-            _log_voice_error(f"provider={cfg['provider']} attempt={attempt + 1} EXC: {exc}")
+            friendly, retryable = _classify_asr_network_error(exc, label)
+            _log_voice_error(f"provider={provider} attempt={attempt + 1} EXC: {exc}")
             last_err = friendly
             if retryable and attempt == 0:
                 time.sleep(0.6)
                 continue
-            return False, friendly
-    return False, last_err or "语音识别失败"
+            return False, friendly, False, ""
+    return False, last_err or "语音识别失败", last_rotatable, last_short
+
+
+def transcribe_wav_bytes(
+    wav_bytes: bytes,
+    provider: Optional[str] = None,
+    timeout: float = 35.0,
+    allow_rotate: bool = True,
+    on_rotate: Optional[Callable[[str], None]] = None,
+) -> Tuple[bool, str]:
+    cfg = resolve_asr_config(provider)
+    pid = cfg["provider"]
+    base_url = cfg["base_url"]
+    model = cfg["model"]
+    api_key = cfg["api_key"]
+    if not base_url:
+        return False, "未配置语音识别 API 地址"
+    if not api_key and pid != "custom":
+        return False, f"未配置 {cfg['label']} API Key"
+
+    fields: Dict[str, str] = {"model": model, "response_format": "json", "language": "zh"}
+    if cfg.get("prompt"):
+        fields["prompt"] = cfg["prompt"]
+    body, content_type = _build_multipart(fields, "file", "speech.wav", "audio/wav", wav_bytes)
+
+    sec = load_voice_secrets()
+    presets, active_id = get_provider_key_presets(sec, pid)
+    # 构造轮切顺序：当前激活预设优先，其余有 Key 的预设依次跟进
+    ordered: List[Dict[str, str]] = []
+    cur_idx = next((i for i, p in enumerate(presets) if p["id"] == active_id), 0)
+    for offset in range(len(presets)):
+        cand = presets[(cur_idx + offset) % len(presets)]
+        if cand.get("key") or pid == "custom":
+            ordered.append(cand)
+    if not ordered:
+        ordered = [{"id": active_id, "name": cfg.get("preset_name") or pid.upper(), "key": api_key}]
+
+    first_item = ordered[0]
+    ok, res_txt, rotatable, first_reason = _post_transcribe_once(
+        base_url, body, content_type, first_item["key"], pid, cfg["label"], timeout
+    )
+    if ok or (not allow_rotate) or (not rotatable) or len(ordered) <= 1:
+        return ok, res_txt
+
+    # 触发自动轮切：依次尝试剩余预设，首个成功即持久化为新默认预设并提示用户
+    tried_names = [first_item["name"]]
+    for cand in ordered[1:]:
+        tried_names.append(cand["name"])
+        ok2, res_txt2, _rot2, _rsn2 = _post_transcribe_once(
+            base_url, body, content_type, cand["key"], pid, cfg["label"], timeout
+        )
+        if ok2:
+            try:
+                latest_sec = load_voice_secrets()
+                latest_sec.setdefault("active_key_preset", {})[pid] = cand["id"]
+                latest_sec.setdefault("keys", {})[pid] = cand["key"]
+                save_voice_secrets(latest_sec)
+            except Exception:
+                pass
+            notice = f"{first_item['name']} {first_reason}，已自动轮切至 {cand['name']}"
+            _log_voice_error(f"auto_rotate: {notice}")
+            if on_rotate:
+                try:
+                    on_rotate(notice)
+                except Exception:
+                    pass
+            return True, res_txt2
+
+    all_names = "/".join(tried_names)
+    return False, f"全部 {cfg['label']} 密钥预设均不可用（{all_names}），请充值或更换接口"
 
 
 def test_asr_connection(provider: Optional[str] = None) -> Tuple[bool, str]:
-    """用 0.6s 静音 WAV 测试语音 API 连通性。"""
+    """用 0.6s 静音 WAV 测试当前选中预设的语音 API 连通性（不触发自动轮切，精确检验当前 Key）。"""
     wav = pcm_to_wav_bytes(b"\x00\x00" * 9600, sample_rate=16000)
-    ok, msg = transcribe_wav_bytes(wav, provider=provider, timeout=18.0)
+    ok, msg = transcribe_wav_bytes(wav, provider=provider, timeout=18.0, allow_rotate=False)
     if ok:
         return True, "连接成功"
     return False, msg
@@ -672,7 +767,13 @@ class VoiceDictationController:
 
         def _worker() -> None:
             wav = pcm_to_wav_bytes(pcm, sample_rate=16000)
-            ok, txt = transcribe_wav_bytes(wav, provider=provider, timeout=35.0)
+            ok, txt = transcribe_wav_bytes(
+                wav,
+                provider=provider,
+                timeout=35.0,
+                allow_rotate=True,
+                on_rotate=lambda notice: self._on_status(notice) if self._on_status else None,
+            )
             committed_texts: List[str] = []
             err_msg = ""
             with self._commit_lock:
