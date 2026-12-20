@@ -269,6 +269,49 @@ def load_kb_prefs() -> Dict[str, Any]:
     return prefs
 
 
+def _is_bar_running() -> bool:
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.OpenMutexW.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        h = k32.OpenMutexW(0x00100000, False, "Global\\RimeXuanjinFloatingBarMutex_v4")
+        err = ctypes.get_last_error()
+        if h:
+            k32.CloseHandle(h)
+            return True
+        if err == 5:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _read_saved_zh_mode() -> bool:
+    try:
+        if BAR_CFG.exists():
+            d = json.loads(BAR_CFG.read_text(encoding="utf-8"))
+            if isinstance(d, dict) and "zh_mode" in d:
+                return bool(d["zh_mode"])
+    except Exception:
+        pass
+    return True
+
+
+def _save_zh_mode(zh_mode: bool) -> None:
+    try:
+        d: Dict[str, Any] = {}
+        if BAR_CFG.exists():
+            raw = json.loads(BAR_CFG.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                d = raw
+        d["zh_mode"] = bool(zh_mode)
+        BAR_CFG.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
 class KeyboardBridge(QObject):
     def __init__(self, win: "WebKeyboardWindow") -> None:
         super().__init__(win)
@@ -296,6 +339,10 @@ class KeyboardBridge(QObject):
     @Slot(bool)
     def toggleVoice(self, _active: bool) -> None:
         self._win.request_voice_toggle()
+
+    @Slot()
+    def toggleLang(self) -> None:
+        self._win.request_lang_toggle()
 
 
 class _NoActivateChildFilter(QAbstractNativeEventFilter):
@@ -352,6 +399,7 @@ class WebKeyboardWindow(QWidget):
         self._prefs = load_kb_prefs()
         self._js_ready = False
         self._voice_active = False
+        self._zh_mode = _read_saved_zh_mode()
         self._my_pid = os.getpid()
         self._last_target_hwnd: int = 0
 
@@ -547,16 +595,26 @@ class WebKeyboardWindow(QWidget):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._apply_no_activate()
+        _send_bar_udp("kb_state:1")
         if self._js_ready:
             caps = bool(user32.GetKeyState(0x14) & 1)
-            self._view.page().runJavaScript(f"window.__setCaps && window.__setCaps({str(caps).lower()});")
+            self._zh_mode = _read_saved_zh_mode()
+            self._view.page().runJavaScript(
+                f"window.__setCaps && window.__setCaps({str(caps).lower()});"
+                f"window.__setLang && window.__setLang({str(self._zh_mode).lower()});"
+            )
 
     def push_initial_state(self) -> None:
         self._js_ready = True
         self._push_theme()
         self._push_prefs()
         caps = bool(user32.GetKeyState(0x14) & 1)
-        self._view.page().runJavaScript(f"window.__setCaps && window.__setCaps({str(caps).lower()});")
+        self._zh_mode = _read_saved_zh_mode()
+        self._view.page().runJavaScript(
+            f"window.__setCaps && window.__setCaps({str(caps).lower()});"
+            f"window.__setLang && window.__setLang({str(self._zh_mode).lower()});"
+        )
+        _send_bar_udp("kb_state:1" if self.isVisible() else "kb_state:0")
 
     def _push_theme(self) -> None:
         if not self._js_ready:
@@ -611,6 +669,18 @@ class WebKeyboardWindow(QWidget):
         # 统一交由常驻悬浮条中的 VoiceDictationController 作为唯一真源，避免状态脱节
         _send_bar_udp("voice_toggle")
 
+    def request_lang_toggle(self) -> None:
+        # 优先收口到悬浮条统一发 Shift 并双向同步；悬浮条未启动时本地兜底直接切 Shift
+        if _is_bar_running():
+            _send_bar_udp("lang_toggle")
+        else:
+            self.ensure_target_focus()
+            send_vk_tap(0x10)
+            self._zh_mode = not self._zh_mode
+            _save_zh_mode(self._zh_mode)
+            if self._js_ready:
+                self._view.page().runJavaScript(f"window.__setLang && window.__setLang({str(self._zh_mode).lower()});")
+
     def set_voice_recording(self, active: bool, notify_bar: bool = False) -> None:
         if notify_bar:
             _send_bar_udp("voice_toggle" if active else "voice_stop")
@@ -621,12 +691,14 @@ class WebKeyboardWindow(QWidget):
 
     def hideEvent(self, event) -> None:
         self._persist_position()
+        _send_bar_udp("kb_state:0")
         if self._voice_active:
             self.set_voice_recording(False, notify_bar=True)
         super().hideEvent(event)
 
     def closeEvent(self, event) -> None:
         self._persist_position()
+        _send_bar_udp("kb_state:0")
         if self._voice_active:
             self.set_voice_recording(False, notify_bar=True)
         super().closeEvent(event)
@@ -683,6 +755,13 @@ class WebKeyboardWindow(QWidget):
                     if ve == "off" and self._voice_active:
                         self.set_voice_recording(False, notify_bar=True)
                     self._push_prefs()
+            elif msg == "query_state":
+                _send_bar_udp("kb_state:1" if self.isVisible() else "kb_state:0")
+            elif msg.startswith("lang_state:"):
+                zh = msg.endswith(":1")
+                self._zh_mode = zh
+                if self._js_ready:
+                    self._view.page().runJavaScript(f"window.__setLang && window.__setLang({str(zh).lower()});")
             elif msg.startswith("voice_state:"):
                 # 仅同步来自悬浮条的录音状态展示（避免重复发 Win+H）
                 st = msg.endswith("1")

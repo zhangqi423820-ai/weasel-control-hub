@@ -34,6 +34,7 @@ except ImportError:
 
 from PySide6.QtCore import (
     QEasingCurve,
+    QEvent,
     QFileSystemWatcher,
     QPoint,
     QPointF,
@@ -165,10 +166,12 @@ EDGE_SNAP_THRESHOLD = 28
 DETACH_PULL_THRESHOLD = 34
 SIDE_TAB_W = 28
 SIDE_TAB_H = 52
+SIDE_TAB_EXPAND_H = 116
 SIDE_CORNER_R = 11.0
 SIDE_EAR_R = 8.0
 SIDE_PAD = 14
 SIDE_V_PAD = 14
+SIDE_BTN_OFFSET_Y = 35.0
 
 TOP_TAB_W = 54
 TOP_TAB_H = 24
@@ -2192,6 +2195,13 @@ class XuanjinFloatingBar(QWidget):
         self._is_docked: bool = False
         self._temp_expanded_side: Optional[str] = None
         self._hovered: bool = False
+        self._menu_open: bool = False
+        self._kb_visible: bool = False
+        self._side_expand_t: float = 0.0
+        self._side_hover_zone: Optional[str] = None
+        self._side_press_zone: Optional[str] = None
+        self._dock_anchor_cy: Optional[int] = None
+        self._side_want_expand: bool = False
         self._pressed: bool = False
         self._moved_far: bool = False
         self._drag_origin: Optional[QPoint] = None
@@ -2200,6 +2210,17 @@ class XuanjinFloatingBar(QWidget):
         self._dock_pull_px: float = 0.0
         self._dock_dragging_axis: bool = False
         self._pop_scale: float = 1.0
+
+        self._side_expand_anim = QVariantAnimation(self)
+        self._side_expand_anim.setDuration(170)
+        self._side_expand_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._side_expand_anim.valueChanged.connect(self._on_side_expand_step)
+        self._side_expand_anim.finished.connect(self._on_side_expand_done)
+
+        self._side_collapse_timer = QTimer(self)
+        self._side_collapse_timer.setSingleShot(True)
+        self._side_collapse_timer.setInterval(260)
+        self._side_collapse_timer.timeout.connect(self._on_side_collapse_timeout)
 
         self._fuse_from_pos: Optional[QPoint] = None
         self._fuse_to_pos: Optional[QPoint] = None
@@ -2230,6 +2251,7 @@ class XuanjinFloatingBar(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
         self._bar_inner = QWidget(self)
@@ -2327,6 +2349,8 @@ class XuanjinFloatingBar(QWidget):
         self._apply_theme_all()
         self._restore_initial_geometry()
         self._setup_realtime_sync()
+        _send_kb_udp("query_state")
+        _send_kb_udp(f"lang_state:{1 if self._st.get('zh_mode', True) else 0}")
 
     def _setup_realtime_sync(self) -> None:
         self._udp = QUdpSocket(self)
@@ -2377,6 +2401,15 @@ class XuanjinFloatingBar(QWidget):
                             self._apply_theme_all()
             elif msg == "open_kb":
                 self.show_keyboard()
+            elif msg == "lang_toggle":
+                self._toggle_lang()
+            elif msg in ("kb_state:1", "kb_state:0"):
+                vis = msg.endswith(":1")
+                self._kb_visible = vis
+                self._btn_kb.set_active(vis)
+                if vis:
+                    _send_kb_udp(f"lang_state:{1 if self._st.get('zh_mode', True) else 0}")
+                self.update()
             elif msg == "voice_toggle":
                 self._toggle_voice()
             elif msg == "voice_stop":
@@ -2523,6 +2556,12 @@ class XuanjinFloatingBar(QWidget):
         persist: bool = True,
     ) -> None:
         self._recollapse_timer.stop()
+        self._side_collapse_timer.stop()
+        self._side_expand_anim.stop()
+        self._side_expand_t = 0.0
+        self._side_want_expand = False
+        self._side_hover_zone = None
+        self._side_press_zone = None
         scr = QApplication.screenAt(self.geometry().center()) or QApplication.primaryScreen()
         av = scr.availableGeometry() if scr else QRectF(0, 0, 1920, 1040).toRect()
 
@@ -2542,6 +2581,7 @@ class XuanjinFloatingBar(QWidget):
             cy = anchor_y if anchor_y is not None else (av.y() + int(av.height() * 0.56))
             ny = max(av.top() + 8, min(int(cy) - win_h // 2, av.bottom() - win_h - 12))
             self.move(nx, ny)
+            self._dock_anchor_cy = self.geometry().center().y()
         else:
             win_w = TOP_TAB_W + TOP_H_PAD * 2
             win_h = TOP_TAB_H + TOP_V_PAD
@@ -2549,6 +2589,7 @@ class XuanjinFloatingBar(QWidget):
             cx = anchor_x if anchor_x is not None else (av.x() + av.width() // 2)
             nx = max(av.left() + 8, min(int(cx) - win_w // 2, av.right() - win_w - 8))
             self.move(nx, av.y())
+            self._dock_anchor_cy = None
 
         if persist:
             self._st["dock_edge"] = side
@@ -2559,6 +2600,12 @@ class XuanjinFloatingBar(QWidget):
 
     def _expand_from_dock(self, temporary: bool, cursor_global: Optional[QPoint] = None) -> None:
         self._recollapse_timer.stop()
+        self._side_collapse_timer.stop()
+        self._side_expand_anim.stop()
+        self._side_expand_t = 0.0
+        self._side_want_expand = False
+        self._side_hover_zone = None
+        self._side_press_zone = None
         prev_side = self._dock_side or "right"
         cx, cy = self.geometry().center().x(), self.geometry().center().y()
         scr = QApplication.screenAt(cursor_global or self.geometry().center()) or QApplication.primaryScreen()
@@ -2616,11 +2663,117 @@ class XuanjinFloatingBar(QWidget):
             if not self.frameGeometry().contains(QCursor.pos()):
                 self._start_fuse_to_dock(self._temp_expanded_side)
 
+    def _side_body_height(self) -> float:
+        return float(SIDE_TAB_H) + (float(SIDE_TAB_EXPAND_H) - float(SIDE_TAB_H)) * self._side_expand_t
+
+    def _side_card_rect(self) -> QRectF:
+        pull = max(0.0, min(11.0, float(self._dock_pull_px)))
+        v_stretch = 2.5 if self._dock_dragging_axis else 0.0
+        body_w = float(SIDE_TAB_W) + pull
+        body_h = self._side_body_height() + v_stretch
+        card_x = 0.0 if self._dock_side == "left" else (float(self.width()) - body_w)
+        card_y = (float(self.height()) - body_h) / 2.0
+        return QRectF(card_x, card_y, body_w, body_h)
+
+    def _resize_side_window_centered(self, win_h: int) -> None:
+        if self._dock_side not in ("left", "right"):
+            return
+        win_w = SIDE_TAB_W + SIDE_PAD
+        scr = QApplication.screenAt(self.geometry().center()) or QApplication.primaryScreen()
+        av = scr.availableGeometry() if scr else QRectF(0, 0, 1920, 1040).toRect()
+        cy = self._dock_anchor_cy if self._dock_anchor_cy is not None else self.geometry().center().y()
+        nx = av.x() if self._dock_side == "left" else (av.x() + av.width() - win_w)
+        ny = max(av.top() + 8, min(int(cy) - win_h // 2, av.bottom() - win_h - 12))
+        if self.height() != win_h or self.width() != win_w:
+            self.setFixedSize(win_w, win_h)
+        if self.x() != nx or self.y() != ny:
+            self.move(nx, ny)
+
+    def _start_side_hover_expand(self) -> None:
+        if not (self._is_docked and self._dock_side in ("left", "right")):
+            return
+        self._side_collapse_timer.stop()
+        self._side_want_expand = True
+        exp_h = SIDE_TAB_EXPAND_H + SIDE_V_PAD * 2
+        if self.height() < exp_h:
+            self._dock_anchor_cy = self.geometry().center().y()
+            self._resize_side_window_centered(exp_h)
+        if self._side_expand_t >= 0.999:
+            self._side_expand_t = 1.0
+            self.update()
+            return
+        self._side_expand_anim.stop()
+        self._side_expand_anim.setDuration(max(80, int(170 * (1.0 - self._side_expand_t))))
+        self._side_expand_anim.setStartValue(self._side_expand_t)
+        self._side_expand_anim.setEndValue(1.0)
+        self._side_expand_anim.start()
+
+    def _start_side_hover_collapse(self) -> None:
+        if not (self._is_docked and self._dock_side in ("left", "right")):
+            return
+        self._side_want_expand = False
+        self._side_hover_zone = None
+        if self._side_expand_t <= 0.001:
+            self._side_expand_t = 0.0
+            self._resize_side_window_centered(SIDE_TAB_H + SIDE_V_PAD * 2)
+            self.update()
+            return
+        self._side_expand_anim.stop()
+        self._side_expand_anim.setDuration(max(80, int(155 * self._side_expand_t)))
+        self._side_expand_anim.setStartValue(self._side_expand_t)
+        self._side_expand_anim.setEndValue(0.0)
+        self._side_expand_anim.start()
+
+    def _on_side_expand_step(self, val) -> None:
+        self._side_expand_t = max(0.0, min(1.0, float(val)))
+        self.update()
+
+    def _on_side_expand_done(self) -> None:
+        if not self._is_docked or self._dock_side not in ("left", "right"):
+            return
+        if not self._side_want_expand and self._side_expand_t <= 0.005:
+            self._side_expand_t = 0.0
+            self._resize_side_window_centered(SIDE_TAB_H + SIDE_V_PAD * 2)
+        self.update()
+
+    def _on_side_collapse_timeout(self) -> None:
+        if not (self._is_docked and self._dock_side in ("left", "right")):
+            return
+        if self._pressed or self._menu_open:
+            return
+        # 以全局鼠标位置二次核验是否真的离开卡片本体
+        local_pt = self.mapFromGlobal(QCursor.pos())
+        card = self._side_card_rect()
+        if card.adjusted(-3.0, -3.0, 3.0, 3.0).contains(QPointF(local_pt)):
+            self._hovered = True
+            self._side_hover_zone = self._hit_side_zone(QPointF(local_pt))
+            self.update()
+            return
+        self._hovered = False
+        self._start_side_hover_collapse()
+
+    def _hit_side_zone(self, pos: QPointF) -> Optional[str]:
+        if not (self._is_docked and self._dock_side in ("left", "right")):
+            return None
+        card = self._side_card_rect()
+        if not card.adjusted(-4.0, -2.0, 4.0, 2.0).contains(pos):
+            return None
+        if self._side_expand_t < 0.45:
+            return "logo"
+        cy = card.center().y()
+        dy = pos.y() - cy
+        if dy <= -18.0:
+            return "voice"
+        if dy >= 18.0:
+            return "kb"
+        return "logo"
+
     def _toggle_lang(self) -> None:
         send_vk_tap(0x10)
         self._st["zh_mode"] = not self._st.get("zh_mode", True)
         self._btn_lang.set_svg("lang_zh" if self._st["zh_mode"] else "lang_en")
         save_bar_state(self._st)
+        _send_kb_udp(f"lang_state:{1 if self._st['zh_mode'] else 0}")
 
     def _toggle_punct(self) -> None:
         send_vk_combo(0xBE, ["ctrl"])
@@ -2774,15 +2927,30 @@ class XuanjinFloatingBar(QWidget):
     def enterEvent(self, event) -> None:
         self._hovered = True
         self._recollapse_timer.stop()
+        if self._is_docked and self._dock_side in ("left", "right"):
+            self._start_side_hover_expand()
         self.update()
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:
         self._hovered = False
+        self._side_hover_zone = None
         if self._temp_expanded_side and not self._is_docked and not self._pressed:
             self._recollapse_timer.start()
+        elif self._is_docked and self._dock_side in ("left", "right") and not self._pressed and not self._menu_open:
+            self._side_collapse_timer.start()
         self.update()
         super().leaveEvent(event)
+
+    def event(self, ev):
+        if ev.type() == QEvent.Type.HoverMove and self._is_docked and self._dock_side in ("left", "right") and not self._pressed:
+            pos = ev.position()
+            new_zone = self._hit_side_zone(pos)
+            if new_zone != self._side_hover_zone:
+                self._side_hover_zone = new_zone
+                self.setCursor(Qt.CursorShape.PointingHandCursor if new_zone else Qt.CursorShape.ArrowCursor)
+                self.update()
+        return super().event(ev)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -2790,6 +2958,7 @@ class XuanjinFloatingBar(QWidget):
                 self._fuse_anim.stop()
                 self._pop_scale = 1.0
                 self._fuse_side = None
+            self._side_collapse_timer.stop()
             self._pressed = True
             self._moved_far = False
             self._dock_pull_px = 0.0
@@ -2797,6 +2966,10 @@ class XuanjinFloatingBar(QWidget):
             self._press_global = event.globalPosition().toPoint()
             self._dock_start_pos = self.pos()
             self._drag_origin = self._press_global - self.frameGeometry().topLeft()
+            if self._is_docked and self._dock_side in ("left", "right"):
+                self._side_press_zone = self._hit_side_zone(event.position())
+            else:
+                self._side_press_zone = None
             self.update()
             event.accept()
         elif event.button() == Qt.MouseButton.RightButton:
@@ -2854,14 +3027,21 @@ class XuanjinFloatingBar(QWidget):
             self._moved_far = False
 
             if self._is_docked:
+                zone = self._side_press_zone
+                self._side_press_zone = None
                 self._dock_pull_px = 0.0
                 self._dock_dragging_axis = False
-                self.update()
                 if was_drag:
+                    self._dock_anchor_cy = self.geometry().center().y()
                     self._st["dock_edge"] = self._dock_side
                     self._st["x"] = self.geometry().center().x()
                     self._st["y"] = self.geometry().center().y()
                     save_bar_state(self._st)
+                    self.update()
+                elif self._dock_side in ("left", "right") and zone == "voice":
+                    self._toggle_voice()
+                elif self._dock_side in ("left", "right") and zone == "kb":
+                    self.toggle_keyboard()
                 else:
                     self._expand_from_dock(temporary=True)
             else:
@@ -2908,7 +3088,14 @@ class XuanjinFloatingBar(QWidget):
         act_quit = QAction("退出悬浮状态栏", menu)
         act_quit.triggered.connect(lambda: (_send_kb_udp("quit"), QApplication.quit()))
         menu.addAction(act_quit)
-        menu.exec(gpos)
+        self._menu_open = True
+        self._side_collapse_timer.stop()
+        try:
+            menu.exec(gpos)
+        finally:
+            self._menu_open = False
+            if self._is_docked and self._dock_side in ("left", "right") and not self._pressed:
+                self._side_collapse_timer.start()
 
     def paintEvent(self, event) -> None:
         p = QPainter(self)
@@ -2957,11 +3144,12 @@ class XuanjinFloatingBar(QWidget):
         p.drawPath(fill_path)
 
     def _paint_side_island(self, p: QPainter, tk: Dict, side: str) -> None:
+        t = max(0.0, min(1.0, float(self._side_expand_t)))
         pull = max(0.0, min(11.0, float(self._dock_pull_px)))
         pull_ratio = pull / 10.0
         v_stretch = 2.5 if self._dock_dragging_axis else 0.0
         body_w = float(SIDE_TAB_W) + pull
-        body_h = float(SIDE_TAB_H) + v_stretch
+        body_h = self._side_body_height() + v_stretch
         card_x = 0.0 if side == "left" else (float(self.width()) - body_w)
         card_y = (float(self.height()) - body_h) / 2.0
         card_rect = QRectF(card_x, card_y, body_w, body_h)
@@ -2974,20 +3162,34 @@ class XuanjinFloatingBar(QWidget):
         p.fillPath(sh_fill.subtracted(fill_path), QColor(*tk["shadow"]))
         p.restore()
 
-        # 100% 复用 AGY 启动台侧边灵动岛同源丝缎微云纹底图
+        # 100% 复用 AGY 启动台侧边灵动岛同源丝缎微云纹底图（拉伸时以同色丝缎底过渡防云纹拉变形）
         bounds = fill_path.boundingRect()
         scene_pix = get_island_scene_pixmap(
             int(round(bounds.width())),
-            int(round(bounds.height())),
+            SIDE_TAB_H,
             self._dn,
             variant="side_left" if side == "left" else "side_right",
         )
         p.save()
         p.setClipPath(fill_path)
+        p.fillPath(fill_path, QColor(tk["bg_top"]))
         if scene_pix is not None:
-            p.drawPixmap(bounds, scene_pix, QRectF(scene_pix.rect()))
-        else:
-            p.fillPath(fill_path, QColor(tk["bg_top"]))
+            if t <= 0.08:
+                p.drawPixmap(bounds, scene_pix, QRectF(scene_pix.rect()))
+            else:
+                # 上下延伸时保持底图等比居中不拉伸，并用柔和上下暗/亮渐变融入同色丝缎底
+                draw_h = min(bounds.height(), float(SIDE_TAB_H) + 8.0)
+                mid_rect = QRectF(bounds.x(), bounds.center().y() - draw_h * 0.5, bounds.width(), draw_h)
+                p.drawPixmap(mid_rect, scene_pix, QRectF(scene_pix.rect()))
+                edge_col = QColor(tk["bg_top"])
+                g_top = QLinearGradient(0, mid_rect.top(), 0, mid_rect.top() + 18.0)
+                g_top.setColorAt(0.0, edge_col)
+                g_top.setColorAt(1.0, QColor(edge_col.red(), edge_col.green(), edge_col.blue(), 0))
+                p.fillRect(QRectF(bounds.x(), mid_rect.top(), bounds.width(), 18.0), g_top)
+                g_bot = QLinearGradient(0, mid_rect.bottom() - 18.0, 0, mid_rect.bottom())
+                g_bot.setColorAt(0.0, QColor(edge_col.red(), edge_col.green(), edge_col.blue(), 0))
+                g_bot.setColorAt(1.0, edge_col)
+                p.fillRect(QRectF(bounds.x(), mid_rect.bottom() - 18.0, bounds.width(), 18.0), g_bot)
         p.restore()
 
         if self._dock_dragging_axis or pull_ratio > 0.05:
@@ -2998,52 +3200,130 @@ class XuanjinFloatingBar(QWidget):
             p.drawLine(QPointF(edge_x, card_rect.top() + 10.0), QPointF(edge_x, card_rect.bottom() - 10.0))
 
         voice_on = bool(self._voice_active)
+        kb_on = bool(self._kb_visible)
         v_pulse = 0.5 + 0.5 * math.sin(self._dock_voice_tick * 0.24) if voice_on else 0.0
+        is_day = (self._dn == "day")
 
-        bd_c = QColor(tk["border_hi"] if (voice_on or self._hovered or self._dock_dragging_axis or pull_ratio > 0.3) else tk["border"])
+        bd_c = QColor(tk["border_hi"] if (voice_on or self._hovered or self._dock_dragging_axis or pull_ratio > 0.3 or t > 0.05) else tk["border"])
         if voice_on:
             bd_c.setAlpha(int(175 + 75 * v_pulse))
             bd_w = 1.2 + 0.25 * v_pulse
         else:
-            bd_c.setAlpha(215 if (self._hovered or pull_ratio > 0.2) else int(tk.get("border_alpha", 140)))
+            bd_c.setAlpha(215 if (self._hovered or pull_ratio > 0.2 or t > 0.1) else int(tk.get("border_alpha", 140)))
             bd_w = 0.95 + (0.25 if pull_ratio > 0.3 else 0.0)
         p.setPen(QPen(bd_c, bd_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawPath(stroke_path)
 
-        # 居中绘制官方原版小狼毫徽标（流金品牌色着色）+ 贴边语音态实时流金声纹与呼吸光点
         cx = card_rect.center().x() + (-0.5 if side == "left" else 0.5)
         cy = card_rect.center().y()
-        icon_col = tk["icon_hover"] if (self._hovered or voice_on) else tk.get("icon_brand", tk["icon"])
+        brand_col = tk.get("icon_brand", tk["icon"])
+        hover_col = tk["icon_hover"]
+        g_bright = QColor("#C79232" if is_day else "#FAE3A8")
+        g_main = QColor("#9E7229" if is_day else "#DFB970")
+
+        # 悬停延伸时绘制上下两个快捷开关（上：语音输入，下：软键盘）及细腻分隔线
+        if t > 0.04:
+            item_alpha = max(0.0, min(1.0, (t - 0.12) / 0.78))
+            offset_y = 14.0 + (SIDE_BTN_OFFSET_Y - 14.0) * t
+            btn_s = 22.0
+            ico_s = 14.5
+
+            p.save()
+            p.setClipPath(fill_path)
+            p.setOpacity(item_alpha)
+
+            # 细腻分段刻线（上/下）
+            div_c = QColor(tk["border"])
+            div_c.setAlpha(int(68 if is_day else 56))
+            p.setPen(QPen(div_c, 0.85, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(QPointF(cx - 6.5, cy - 17.5 * t), QPointF(cx + 6.5, cy - 17.5 * t))
+            p.drawLine(QPointF(cx - 6.5, cy + 17.5 * t), QPointF(cx + 6.5, cy + 17.5 * t))
+
+            # 上方按钮：语音输入
+            v_cy = cy - offset_y
+            v_rect = QRectF(cx - btn_s * 0.5, v_cy - btn_s * 0.5, btn_s, btn_s)
+            v_hov = (self._side_hover_zone == "voice")
+            if voice_on or v_hov:
+                pill_bg = QColor(g_main if voice_on else tk["border"])
+                pill_bg.setAlpha(int((82 if is_day else 74) if voice_on else (46 if is_day else 42)))
+                pill_bd = QColor(g_bright if voice_on else tk["border_hi"])
+                pill_bd.setAlpha(int(195 if voice_on else 135))
+                p.setBrush(pill_bg)
+                p.setPen(QPen(pill_bd, 0.9))
+                p.drawRoundedRect(v_rect, 6.5, 6.5)
+            v_ico_col = g_bright.name() if voice_on else (hover_col if v_hov else brand_col)
+            v_ico_name = "voice_wave" if voice_on else "voice_mic"
+            draw_rime_svg(p, v_ico_name, QRectF(cx - ico_s * 0.5, v_cy - ico_s * 0.5, ico_s, ico_s), v_ico_col)
+            if voice_on:
+                dot_c = QColor(g_bright)
+                dot_c.setAlpha(int(175 + 80 * v_pulse))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(dot_c)
+                p.drawEllipse(QPointF(cx + 7.2, v_cy - 7.2), 1.9, 1.9)
+
+            # 下方按钮：软键盘
+            k_cy = cy + offset_y
+            k_rect = QRectF(cx - btn_s * 0.5, k_cy - btn_s * 0.5, btn_s, btn_s)
+            k_hov = (self._side_hover_zone == "kb")
+            if kb_on or k_hov:
+                pill_bg = QColor(g_main if kb_on else tk["border"])
+                pill_bg.setAlpha(int((74 if is_day else 66) if kb_on else (46 if is_day else 42)))
+                pill_bd = QColor(g_bright if kb_on else tk["border_hi"])
+                pill_bd.setAlpha(int(180 if kb_on else 135))
+                p.setBrush(pill_bg)
+                p.setPen(QPen(pill_bd, 0.9))
+                p.drawRoundedRect(k_rect, 6.5, 6.5)
+            k_ico_col = g_bright.name() if kb_on else (hover_col if k_hov else brand_col)
+            draw_rime_svg(p, "soft_keyboard", QRectF(cx - ico_s * 0.5, k_cy - ico_s * 0.5, ico_s, ico_s), k_ico_col)
+            if kb_on:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(g_bright)
+                p.drawEllipse(QPointF(cx + 7.2, k_cy - 7.2), 1.9, 1.9)
+
+            p.restore()
+
+        # 中央徽标：悬停logo区域时轻微高亮提示可展开完整悬浮条
+        logo_hov = (t > 0.35 and self._side_hover_zone == "logo")
+        icon_col = hover_col if (logo_hov or voice_on or (self._hovered and t <= 0.35)) else brand_col
+        if logo_hov:
+            p.save()
+            l_bg = QColor(tk["border"])
+            l_bg.setAlpha(42 if is_day else 38)
+            p.setBrush(l_bg)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawRoundedRect(QRectF(cx - 11.0, cy - 11.5, 22.0, 23.0), 6.0, 6.0)
+            p.restore()
         s = 17.5
         draw_rime_svg(p, "wolf_seal_vert", QRectF(cx - s / 2.0, cy - s / 2.0, s, s), icon_col)
 
-        if voice_on:
-            is_day = (self._dn == "day")
-            g_bright = QColor("#C79232" if is_day else "#FAE3A8")
-            g_main = QColor("#9E7229" if is_day else "#DFB970")
-            # 顶部呼吸流金光点
-            halo = QColor(g_bright)
-            halo.setAlpha(int(55 + 65 * v_pulse))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(halo)
-            p.drawEllipse(QPointF(cx, cy - 15.0), 3.6 + 0.8 * v_pulse, 3.6 + 0.8 * v_pulse)
-            p.setBrush(g_bright)
-            p.drawEllipse(QPointF(cx, cy - 15.0), 1.8, 1.8)
-            # 底部 3 根实时跳动的迷你流金声纹竖条
-            lvl = max(0.18, self._dock_voice_level)
-            p.setBrush(g_main)
-            for idx, wgt in enumerate((0.68, 1.0, 0.72)):
-                wave = 0.5 + 0.5 * math.sin(self._dock_voice_tick * 0.42 + idx * 1.4)
-                bh = max(2.6, min(8.2, 2.8 + (3.2 * wave + 3.8 * lvl) * wgt))
-                bx = cx - 4.5 + idx * 3.6
-                p.drawRoundedRect(QRectF(bx, cy + 15.5 - bh * 0.5, 1.8, bh), 0.9, 0.9)
-        else:
-            tick_c = QColor(icon_col)
-            tick_c.setAlpha(100)
-            p.setPen(QPen(tick_c, 0.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-            p.drawLine(QPointF(cx - 3.0, cy - 15.0), QPointF(cx + 3.0, cy - 15.0))
-            p.drawLine(QPointF(cx - 3.0, cy + 15.0), QPointF(cx + 3.0, cy + 15.0))
+        # 静止态（未悬停延伸）保持 100% 原样：仅在语音开启时显示顶部呼吸点与底部 3 根迷你声纹，平时显示上下刻线
+        if t < 0.25:
+            idle_alpha = max(0.0, 1.0 - t / 0.25)
+            p.save()
+            p.setOpacity(idle_alpha)
+            if voice_on:
+                halo = QColor(g_bright)
+                halo.setAlpha(int(55 + 65 * v_pulse))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(halo)
+                p.drawEllipse(QPointF(cx, cy - 15.0), 3.6 + 0.8 * v_pulse, 3.6 + 0.8 * v_pulse)
+                p.setBrush(g_bright)
+                p.drawEllipse(QPointF(cx, cy - 15.0), 1.8, 1.8)
+                lvl = max(0.18, self._dock_voice_level)
+                p.setBrush(g_main)
+                for idx, wgt in enumerate((0.68, 1.0, 0.72)):
+                    wave = 0.5 + 0.5 * math.sin(self._dock_voice_tick * 0.42 + idx * 1.4)
+                    bh = max(2.6, min(8.2, 2.8 + (3.2 * wave + 3.8 * lvl) * wgt))
+                    bx = cx - 4.5 + idx * 3.6
+                    p.drawRoundedRect(QRectF(bx, cy + 15.5 - bh * 0.5, 1.8, bh), 0.9, 0.9)
+            else:
+                tick_c = QColor(icon_col)
+                tick_c.setAlpha(100)
+                p.setPen(QPen(tick_c, 0.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawLine(QPointF(cx - 3.0, cy - 15.0), QPointF(cx + 3.0, cy - 15.0))
+                p.drawLine(QPointF(cx - 3.0, cy + 15.0), QPointF(cx + 3.0, cy + 15.0))
+            p.restore()
 
     def _paint_top_island(self, p: QPainter, tk: Dict) -> None:
         pull = max(0.0, min(10.0, float(self._dock_pull_px)))

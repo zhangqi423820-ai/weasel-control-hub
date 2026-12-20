@@ -314,7 +314,7 @@
       0 0 8px var(--gold-glow) !important;
   }
 
-  /* ── B 类：状态切换键 (Caps/Fn/简体) — 正常弹起，靠右上角/底部鎏金指示灯清晰表达状态 ── */
+  /* ── B 类：状态切换键 (Caps/Fn/中英) — 正常弹起，靠右上角/底部鎏金指示灯清晰表达状态 ── */
   .key.toggle-on {
     color: var(--gold-hi);
     box-shadow:
@@ -823,7 +823,7 @@
         { icon: 'left', vk: 0x25, u: 1.10, mod: true },
         { icon: 'down', vk: 0x28, u: 1.10, mod: true },
         { icon: 'right', vk: 0x27, u: 1.10, mod: true },
-        { lbl: '简体', vk: 0, u: 1.25, mod: true, role: 'simp' },
+        { lbl: '中', vk: 0, u: 1.25, mod: true, role: 'lang' },
       ]
     }
   ];
@@ -831,7 +831,7 @@
   let bridge = null;
   let curTheme = 'night';
   let fnActive = false;
-  let isTrad = false;
+  let zhMode = true;
   let voiceActive = false;
   const modStates = { ctrl: 0, shift: 0, alt: 0, win: 0, caps: 0 };
   const lastModClick = { ctrl: 0, shift: 0, alt: 0, win: 0 };
@@ -982,7 +982,7 @@
         k.appendChild(wrap);
       }
 
-      if (def.role && ['ctrl', 'shift', 'alt', 'win', 'caps', 'fn', 'simp', 'voice'].includes(def.role)) {
+      if (def.role && ['ctrl', 'shift', 'alt', 'win', 'caps', 'fn', 'lang', 'voice'].includes(def.role)) {
         const led = document.createElement('div');
         led.className = 'led';
         k.appendChild(led);
@@ -1027,9 +1027,10 @@
       const d = k._def;
       if (d.role === 'fn') {
         k.classList.toggle('toggle-on', fnActive);
-      } else if (d.role === 'simp') {
-        k.classList.toggle('toggle-on', isTrad);
-        if (k._mainEl) k._mainEl.textContent = isTrad ? '繁體' : '简体';
+      } else if (d.role === 'lang') {
+        // 双重视觉编码：中文态常态「中」；英文态高亮金框+底部指示灯并显示「英」
+        k.classList.toggle('toggle-on', !zhMode);
+        if (k._mainEl) k._mainEl.textContent = zhMode ? '中' : '英';
       } else if (d.role === 'caps') {
         k.classList.toggle('toggle-on', modStates.caps > 0);
       } else if (d.role === 'voice') {
@@ -1069,10 +1070,14 @@
       if (bridge && bridge.toggleVoice) bridge.toggleVoice(!voiceActive);
       return;
     }
-    if (def.role === 'simp') {
-      isTrad = !isTrad;
-      if (bridge) bridge.sendCombo(0x46, 'ctrl,shift');
-      syncVisuals();
+    if (def.role === 'lang') {
+      if (bridge && bridge.toggleLang) {
+        bridge.toggleLang();
+      } else {
+        zhMode = !zhMode;
+        if (bridge) bridge.sendTap(0x10);
+        syncVisuals();
+      }
       return;
     }
     if (def.role === 'caps') {
@@ -1141,6 +1146,7 @@
     applyBodyClasses();
   };
   window.__setCaps = (on) => { modStates.caps = on ? 2 : 0; syncVisuals(); };
+  window.__setLang = (isZh) => { zhMode = !!isZh; syncVisuals(); };
   window.__setVoice = (on) => { voiceActive = !!on; syncVisuals(); };
 
   if (typeof QWebChannel !== 'undefined' && window.qt && window.qt.webChannelTransport) {
