@@ -21,6 +21,7 @@ from PySide6.QtNetwork import QHostAddress, QUdpSocket
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -521,6 +522,72 @@ def open_weasel_logs() -> None:
         os.startfile(str(temp_dir))
     except Exception:
         pass
+
+
+def _get_installation_yaml_path() -> Path:
+    return RIME_USER_DIR / "installation.yaml"
+
+
+def read_weasel_sync_dir() -> Path:
+    """读取 installation.yaml 中的 sync_dir，未配置时回退至默认 sync 目录。"""
+    inst = _get_installation_yaml_path()
+    default_dir = RIME_USER_DIR / "sync"
+    if not inst.exists():
+        return default_dir
+    try:
+        for line in inst.read_text(encoding="utf-8", errors="ignore").splitlines():
+            m = re.match(r'^\s*sync_dir\s*:\s*(.+?)\s*$', line)
+            if m:
+                raw = m.group(1).strip().strip('"').strip("'")
+                raw = raw.replace("\\\\", "\\")
+                if raw:
+                    return Path(raw)
+    except Exception:
+        pass
+    return default_dir
+
+
+def write_weasel_sync_dir(new_dir: str) -> Path:
+    """原子更新 installation.yaml 中的 sync_dir（保留全部原有字段，适配网盘同步目录）。"""
+    cleaned = str(Path(new_dir.strip()))
+    yaml_escaped = cleaned.replace("\\", "\\\\")
+    inst = _get_installation_yaml_path()
+    lines: List[str] = []
+    if inst.exists():
+        lines = inst.read_text(encoding="utf-8", errors="ignore").splitlines()
+    replaced = False
+    new_lines: List[str] = []
+    for line in lines:
+        if re.match(r'^\s*sync_dir\s*:', line):
+            new_lines.append(f'sync_dir: "{yaml_escaped}"')
+            replaced = True
+        else:
+            new_lines.append(line)
+    if not replaced:
+        new_lines.append(f'sync_dir: "{yaml_escaped}"')
+    tmp = inst.with_suffix(".yaml.tmp")
+    tmp.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    os.replace(tmp, inst)
+    return Path(cleaned)
+
+
+def run_weasel_sync_blocking() -> Tuple[bool, str]:
+    """同步执行小狼毫 /sync 并返回明确状态，供界面给出进度与完成反馈。"""
+    if not WEASEL_DEPLOYER.exists():
+        return False, "未找到小狼毫部署程序"
+    try:
+        res = subprocess.run(
+            [str(WEASEL_DEPLOYER), "/sync"],
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            timeout=30,
+        )
+        if res.returncode == 0:
+            return True, "同步完成"
+        return False, f"同步返回异常代码（{res.returncode}）"
+    except subprocess.TimeoutExpired:
+        return False, "同步超时，请稍后重试"
+    except Exception as e:
+        return False, f"同步失败：{e}"
 
 
 def _list_running_user_exes() -> List[str]:
@@ -2370,6 +2437,139 @@ class CustomPhraseDialog(_XuanjinSubDialog):
         self.accept()
 
 
+class UserSyncDialog(_XuanjinSubDialog):
+    """用户资料同步弹窗（支持自定义网盘同步目录、实时进度反馈、查看上次同步状态与一键打开备份目录）."""
+
+    sync_done = Signal(bool, str)
+
+    def __init__(self, parent: QWidget, dn: str, pal: Dict, ui_font: str) -> None:
+        super().__init__(parent, "用户资料同步与备份", "refresh", dn, pal, ui_font, width=440)
+        self._syncing = False
+        self._did_sync = False
+        self.sync_done.connect(self._on_sync_done)
+
+        hint = QLabel("将个人词频、自造词与自定义配置备份到同步目录；若把目录指向网盘文件夹，即可在多台电脑间合并词库。")
+        hint.setWordWrap(True)
+        hint.setStyleSheet(
+            f'color: {pal["ink_muted"]}; font-family: "{ui_font}", "Microsoft YaHei UI"; '
+            f'font-size: 11.5px; background: transparent;'
+        )
+        self._outer.addWidget(hint)
+
+        dir_lbl = QLabel("同步备份目录")
+        dir_lbl.setStyleSheet(
+            f'color: {pal["gold"]}; font-family: "{ui_font}", "Microsoft YaHei UI"; '
+            f'font-size: 11.5px; font-weight: 700; background: transparent;'
+        )
+        self._outer.addWidget(dir_lbl)
+
+        dir_row = QHBoxLayout()
+        dir_row.setSpacing(6)
+        self._dir_inp = QLineEdit(str(read_weasel_sync_dir()))
+        self._dir_inp.setStyleSheet(self._input_qss())
+        browse_btn = QPushButton("选择目录")
+        browse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        browse_btn.setStyleSheet(self._btn_qss(False))
+        browse_btn.clicked.connect(self._browse_dir)
+        dir_row.addWidget(self._dir_inp, 1)
+        dir_row.addWidget(browse_btn)
+        self._outer.addLayout(dir_row)
+
+        self._status_lbl = QLabel("")
+        self._status_lbl.setWordWrap(True)
+        self._status_lbl.setStyleSheet(
+            f'color: {pal["ink_soft"]}; background: {pal["surface"]}; '
+            f'border: 1px solid {pal["line_soft"]}; border-radius: 8px; padding: 8px 10px; '
+            f'font-family: "{ui_font}", "Microsoft YaHei UI"; font-size: 11.5px;'
+        )
+        self._outer.addWidget(self._status_lbl)
+
+        foot = QHBoxLayout()
+        foot.setSpacing(6)
+        open_btn = QPushButton("打开备份目录")
+        open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        open_btn.setStyleSheet(self._btn_qss(False))
+        open_btn.clicked.connect(self._open_sync_folder)
+        foot.addWidget(open_btn)
+        foot.addStretch()
+        close_btn = QPushButton("关闭")
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.setStyleSheet(self._btn_qss(False))
+        close_btn.clicked.connect(self.accept)
+        self._sync_btn = QPushButton("立即同步")
+        self._sync_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._sync_btn.setStyleSheet(self._btn_qss(True))
+        self._sync_btn.clicked.connect(self._start_sync)
+        foot.addWidget(close_btn)
+        foot.addWidget(self._sync_btn)
+        self._outer.addLayout(foot)
+
+        self._refresh_sync_info()
+
+    def _refresh_sync_info(self, prefix: str = "") -> None:
+        from datetime import datetime
+        d = Path(self._dir_inp.text().strip() or str(read_weasel_sync_dir()))
+        if d.exists():
+            files = [p for p in d.rglob("*") if p.is_file()]
+            if files:
+                latest = max(p.stat().st_mtime for p in files)
+                ts = datetime.fromtimestamp(latest).strftime("%Y-%m-%d %H:%M:%S")
+                info = f"已备份 {len(files)} 个文件 · 最近同步：{ts}"
+            else:
+                info = "同步目录已就绪，尚未生成备份文件"
+        else:
+            info = "同步目录尚未创建，点击“立即同步”将自动创建并导出"
+        self._status_lbl.setText(f"{prefix}\n{info}" if prefix else info)
+
+    def _browse_dir(self) -> None:
+        cur = self._dir_inp.text().strip()
+        start_dir = cur if cur and Path(cur).exists() else str(RIME_USER_DIR)
+        chosen = QFileDialog.getExistingDirectory(self, "选择小狼毫用户资料同步目录", start_dir)
+        if chosen:
+            self._dir_inp.setText(str(Path(chosen)))
+            self._refresh_sync_info("已选择新目录（点击“立即同步”后保存并导出）")
+
+    def _open_sync_folder(self) -> None:
+        d = Path(self._dir_inp.text().strip() or str(read_weasel_sync_dir()))
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(d))
+        except Exception:
+            pass
+
+    def _start_sync(self) -> None:
+        if self._syncing:
+            return
+        raw_dir = self._dir_inp.text().strip()
+        if raw_dir:
+            try:
+                Path(raw_dir).mkdir(parents=True, exist_ok=True)
+                write_weasel_sync_dir(raw_dir)
+            except Exception as e:
+                self._status_lbl.setText(f"保存同步目录失败：{e}")
+                return
+        self._syncing = True
+        self._sync_btn.setEnabled(False)
+        self._sync_btn.setText("同步中…")
+        self._status_lbl.setText("正在后台同步个人词库与自定义配置，请稍候…")
+
+        def _worker() -> None:
+            ok, msg = run_weasel_sync_blocking()
+            self.sync_done.emit(ok, msg)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_sync_done(self, ok: bool, msg: str) -> None:
+        self._syncing = False
+        self._sync_btn.setEnabled(True)
+        self._sync_btn.setText("立即同步")
+        if ok:
+            self._did_sync = True
+            self._refresh_sync_info("同步成功 · 个人词库与配置已更新至备份目录")
+        else:
+            self._status_lbl.setText(msg)
+
+
 class RimeHubWindow(QWidget):
     deploy_finished = Signal(bool, str)
 
@@ -2666,8 +2866,8 @@ class RimeHubWindow(QWidget):
             ("soft_keyboard", "素玄软键盘", open_touch_keyboard),
             ("edit", "快捷短语管理", self._open_custom_phrases),
             ("cat_book", "用户词典管理", lambda: run_weasel_cmd_async("/dict")),
-            ("refresh", "用户资料同步", lambda: run_weasel_cmd_async("/sync")),
-            ("restart", "重启算法服务", restart_weasel_server),
+            ("refresh", "用户资料同步", self._open_user_sync),
+            ("restart", "重启算法服务", self._on_restart_weasel),
             ("folder", "打开 DIY 目录", lambda: os.startfile(str(RIME_DIR))),
             ("settings", "安装修复向导", open_weasel_setup),
             ("sliders", "查看运行日志", open_weasel_logs),
@@ -2801,6 +3001,17 @@ class RimeHubWindow(QWidget):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.foot_lbl.setText("已保存快捷短语，正在静默部署生效...")
             self._deploy_timer.start(120)
+
+    def _open_user_sync(self) -> None:
+        dlg = UserSyncDialog(self, self.dn, PALETTES[self.dn], self.ui_font)
+        dlg.exec()
+        if dlg._did_sync:
+            self.foot_lbl.setText("用户资料同步完成，个人词库与配置已备份")
+
+    def _on_restart_weasel(self) -> None:
+        self.foot_lbl.setText("正在重启小狼毫算法服务…")
+        restart_weasel_server()
+        QTimer.singleShot(1300, lambda: self.foot_lbl.setText("小狼毫算法服务已重启完成"))
 
     def _on_topmost_toggle(self, val: bool) -> None:
         self.state["always_on_top"] = val
