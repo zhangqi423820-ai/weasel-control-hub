@@ -562,14 +562,12 @@ class VoiceDictationController:
             if committed_texts:
                 joined = "".join(committed_texts)
                 type_unicode_text(joined)
-                preview = joined if len(joined) <= 8 else (joined[:7] + "…")
-                self._emit_phase("committed", f"已上屏 · {preview}")
+                self._emit_phase("committed", "聆听中" if self._active else "")
                 if self._on_status:
                     self._on_status(f"已上屏 {len(joined)} 字")
                 if self._active and still_pending == 0:
-                    # 自由输入模式下，短暂展示已上屏后自动回到聆听态
                     def _back_to_listen() -> None:
-                        time.sleep(0.9)
+                        time.sleep(0.48)
                         if self._active and self._pending_uploads == 0:
                             self._emit_phase("listening", "聆听中")
                     threading.Thread(target=_back_to_listen, daemon=True).start()

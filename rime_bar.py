@@ -1725,6 +1725,7 @@ class VoiceCaretHud(QWidget):
         self._target_lvl = 0.0
         self._bars = [0.18, 0.25, 0.32, 0.25, 0.18]
         self._tick = 0
+        self._commit_wave = 0.0  # >0 时播放成功识别流金光波扫过动画 (0 -> 1)
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -1737,19 +1738,19 @@ class VoiceCaretHud(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.setFixedSize(134, 26)
+        self.setFixedSize(98, 26)
 
         self._anim_timer = QTimer(self)
-        self._anim_timer.setInterval(45)
+        self._anim_timer.setInterval(30)
         self._anim_timer.timeout.connect(self._step_wave)
 
         self._track_timer = QTimer(self)
-        self._track_timer.setInterval(140)
+        self._track_timer.setInterval(55)
         self._track_timer.timeout.connect(self._reposition)
 
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
-        self._hide_timer.setInterval(1200)
+        self._hide_timer.setInterval(520)
         self._hide_timer.timeout.connect(self._auto_hide)
 
     def set_theme(self, dn: str) -> None:
@@ -1776,6 +1777,7 @@ class VoiceCaretHud(QWidget):
         self._text = text
         self._hide_timer.stop()
         if phase == "idle":
+            self._commit_wave = 0.0
             self._anim_timer.stop()
             self._track_timer.stop()
             self.hide()
@@ -1784,7 +1786,17 @@ class VoiceCaretHud(QWidget):
         if not self.isVisible():
             self.show()
             apply_no_activate_style(self)
-        if phase in ("listening", "speaking", "recognizing"):
+        if phase == "committed":
+            # 立即再追一次新光标，彻底消除上屏后 0.5-1s 停留延迟，并触发流金光波动画
+            self._commit_wave = 0.01
+            QTimer.singleShot(30, self._reposition)
+            if not self._anim_timer.isActive():
+                self._anim_timer.start()
+            if not self._track_timer.isActive():
+                self._track_timer.start()
+            if not text:
+                self._hide_timer.start()
+        elif phase in ("listening", "speaking", "recognizing"):
             if not self._anim_timer.isActive():
                 self._anim_timer.start()
             if not self._track_timer.isActive():
@@ -1797,21 +1809,33 @@ class VoiceCaretHud(QWidget):
 
     def _auto_hide(self) -> None:
         if self._phase in ("committed", "error", "idle"):
+            self._commit_wave = 0.0
             self._anim_timer.stop()
             self._track_timer.stop()
             self.hide()
 
     def _step_wave(self) -> None:
         self._tick += 1
-        if self._phase == "recognizing":
+        if self._commit_wave > 0.0:
+            self._commit_wave += 0.068
+            if self._commit_wave >= 1.0:
+                self._commit_wave = 0.0
+        if self._commit_wave > 0.0:
+            # 成功识别瞬态流金律动波峰
             for i in range(5):
-                v = 0.25 + 0.55 * (0.5 + 0.5 * math.sin(self._tick * 0.38 - i * 0.7))
+                center = self._commit_wave * 5.0
+                dist = abs(i - center)
+                peak = max(0.0, 1.0 - dist * 0.55)
+                self._bars[i] = min(1.0, 0.28 + 0.72 * peak)
+        elif self._phase == "recognizing":
+            for i in range(5):
+                v = 0.25 + 0.55 * (0.5 + 0.5 * math.sin(self._tick * 0.34 - i * 0.7))
                 self._bars[i] = self._bars[i] * 0.5 + v * 0.5
         else:
             base = 0.16 + self._target_lvl * 0.84
             weights = (0.58, 0.86, 1.0, 0.84, 0.56)
             for i, w in enumerate(weights):
-                ripple = 0.12 * math.sin(self._tick * 0.45 + i * 1.15)
+                ripple = 0.12 * math.sin(self._tick * 0.40 + i * 1.15)
                 target = max(0.14, min(1.0, base * w + ripple * (0.35 + self._target_lvl)))
                 self._bars[i] = self._bars[i] * 0.48 + target * 0.52
         self.update()
@@ -1828,29 +1852,51 @@ class VoiceCaretHud(QWidget):
         bg.setAlpha(238 if self._dn == "night" else 244)
         p.fillPath(path, bg)
 
-        bd = QColor(tk["border_hi"] if self._phase in ("speaking", "recognizing") else tk["border"])
-        bd.setAlpha(185 if self._phase in ("speaking", "recognizing") else 135)
-        p.setPen(QPen(bd, 0.95))
+        # 成功识别动态流金光波扫过效果
+        wave_active = self._commit_wave > 0.0
+        if wave_active:
+            p.save()
+            p.setClipPath(path)
+            w = float(self.width())
+            cx = -w * 0.25 + w * 1.5 * self._commit_wave
+            bw = w * 0.55
+            grad = QLinearGradient(cx - bw * 0.5, 0.0, cx + bw * 0.5, 0.0)
+            glow = QColor(tk["border_hi"] if self._dn == "night" else tk["accent"])
+            fade = math.sin(self._commit_wave * math.pi)
+            c0 = QColor(glow); c0.setAlpha(0)
+            c1 = QColor(glow); c1.setAlpha(int(115 * fade))
+            c2 = QColor(glow); c2.setAlpha(0)
+            grad.setColorAt(0.0, c0)
+            grad.setColorAt(0.5, c1)
+            grad.setColorAt(1.0, c2)
+            p.fillRect(r, grad)
+            p.restore()
+
+        hi = wave_active or self._phase in ("speaking", "recognizing")
+        bd = QColor(tk["border_hi"] if hi else tk["border"])
+        bd.setAlpha(235 if wave_active else (185 if hi else 135))
+        p.setPen(QPen(bd, 1.25 if wave_active else 0.95))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawPath(path)
 
         # 左侧 5 根实时跳动流金声纹竖条
-        bar_c = QColor(tk["accent"])
-        bar_c.setAlpha(235 if self._phase in ("speaking", "recognizing") else 165)
+        bar_c = QColor(tk["border_hi"] if (wave_active and self._dn == "night") else tk["accent"])
+        bar_c.setAlpha(255 if wave_active else (235 if hi else 165))
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(bar_c)
         cy = self.height() * 0.5
         for i, h_norm in enumerate(self._bars):
-            bh = max(3.0, 13.0 * h_norm)
+            bh = max(3.0, 13.5 * h_norm)
             bx = 11.0 + i * 4.2
             p.drawRoundedRect(QRectF(bx, cy - bh * 0.5, 2.0, bh), 1.0, 1.0)
 
-        # 右侧精炼状态字
+        # 右侧精炼状态字（不再显示「已上屏 · xxx」多余文字）
+        disp = self._text if self._phase == "error" else ("识别中" if self._phase == "recognizing" else "聆听中")
         txt_c = QColor(tk["key_fg"] if self._phase != "error" else tk["seal"])
         p.setPen(txt_c)
         f = QFont("LXGW WenKai", 9)
         p.setFont(f)
-        p.drawText(QRectF(36.0, 0.0, self.width() - 44.0, self.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self._text or "聆听中")
+        p.drawText(QRectF(36.0, 0.0, self.width() - 42.0, self.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, disp)
 
 
 # ── 素玄桌面悬浮状态栏 ───────────────────────────────────────────────────────
