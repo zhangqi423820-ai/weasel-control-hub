@@ -1879,17 +1879,17 @@ class VoiceCaretHud(QWidget):
         wave_active = self._commit_wave > 0.0
         is_recog = (self._phase == "recognizing") and not wave_active
 
-        # ── 状态 3（已完成）：整颗胶囊从左向右扫过璀璨流金动态光波 ──
+        # ── 状态 3（已完成）：极克制的跟随光晕，衬托数据流脉冲逐柱送出 ──
         if wave_active:
             p.save()
             p.setClipPath(path)
-            cx_w = -w * 0.3 + w * 1.6 * self._commit_wave
-            bw = w * 0.65
+            cx_w = -w * 0.2 + w * 1.4 * self._commit_wave
+            bw = w * 0.55
             grad = QLinearGradient(cx_w - bw * 0.5, 0.0, cx_w + bw * 0.5, 0.0)
             glow = QColor(tk["border_hi"] if self._dn == "night" else tk["accent"])
             fade = math.sin(self._commit_wave * math.pi)
             c0 = QColor(glow); c0.setAlpha(0)
-            c1 = QColor(glow); c1.setAlpha(int(145 * fade))
+            c1 = QColor(glow); c1.setAlpha(int(92 * fade))
             c2 = QColor(glow); c2.setAlpha(0)
             grad.setColorAt(0.0, c0)
             grad.setColorAt(0.5, c1)
@@ -1897,11 +1897,12 @@ class VoiceCaretHud(QWidget):
             p.fillRect(r, grad)
             p.restore()
 
-        # 外框：聆听静金 / 识别呼吸微亮 / 完成高光流金
+        # 外框：聆听静金 / 识别呼吸微亮 / 完成柔和脉冲微亮
         if wave_active:
+            fade_bd = math.sin(self._commit_wave * math.pi)
             bd = QColor(tk["border_hi"] if self._dn == "night" else tk["accent"])
-            bd.setAlpha(245)
-            bw_pen = 1.3
+            bd.setAlpha(int(165 + 75 * fade_bd))
+            bw_pen = 1.05 + 0.2 * fade_bd
         elif is_recog:
             pulse = 0.5 + 0.5 * math.sin(self._tick * 0.24)
             bd = QColor(tk["border_hi"])
@@ -1927,45 +1928,39 @@ class VoiceCaretHud(QWidget):
         t_sec = self._tick * 0.028
 
         if wave_active:
-            # 方案 B 已完成：所有解码光柱瞬时收拢熔成横贯流金光刃，干脆划出右端（零文字、零对勾）
+            # 已完成：同源 9 柱数据流脉冲（沿 9 根细密竖柱自左向右逐柱点亮拔高并柔光回落，与前两阶段视觉基因完全统一）
             wp = self._commit_wave
             p.setPen(Qt.PenStyle.NoPen)
-            if wp < 0.22:
-                k = wp / 0.22
-                bw_c = 31.0 + k * 6.0
-                bh_c = 5.5 * (1.0 - k) + 2.2 * k
-                p.setBrush(gold_bright)
-                p.drawRoundedRect(QRectF((w - bw_c) * 0.5, cy - bh_c * 0.5, bw_c, bh_c), bh_c * 0.5, bh_c * 0.5)
-            else:
-                k = min(1.0, (wp - 0.22) / 0.78)
-                ease = 1.0 - (1.0 - k) ** 3
-                head_x = 14.0 + ease * 38.0
-                tail_x = 8.0 + (ease ** 1.55) * 40.0
-                blade_w = max(0.0, head_x - tail_x)
-                if blade_w > 0.5:
-                    p.save()
-                    p.setClipPath(path)
-
-                    blade_grad = QLinearGradient(tail_x, 0.0, head_x, 0.0)
-                    c_tail = QColor(gold_bright); c_tail.setAlpha(0)
-                    blade_grad.setColorAt(0.0, c_tail)
-                    blade_grad.setColorAt(0.65, gold_main)
-                    blade_grad.setColorAt(1.0, gold_core)
-
-                    tip_back = head_x - min(5.0, blade_w * 0.25)
-                    blade_path = QPainterPath()
-                    blade_path.moveTo(tail_x, cy)
-                    blade_path.lineTo(tip_back, cy - 1.7)
-                    blade_path.lineTo(head_x, cy)
-                    blade_path.lineTo(tip_back, cy + 1.7)
-                    blade_path.closeSubpath()
-                    p.fillPath(blade_path, blade_grad)
-
-                    halo = QColor(gold_bright)
-                    halo.setAlpha(int(92 * (1.0 - k)))
-                    p.setBrush(halo)
-                    p.drawRoundedRect(QRectF(tail_x, cy - 3.2, blade_w, 6.4), 3.2, 3.2)
-                    p.restore()
+            n = 9
+            bar_w = 1.6
+            gap = 2.1
+            total_w = n * bar_w + (n - 1) * gap
+            start_x = (w - total_w) * 0.5
+            pulse_pos = -1.4 + wp * (n + 2.8)
+            tail_fade = 1.0 - max(0.0, (wp - 0.78) / 0.22) * 0.45
+            for i in range(n):
+                delta = i - pulse_pos
+                if delta >= 0.0:
+                    energy = math.exp(-(delta * delta) / 1.15)
+                else:
+                    energy = math.exp(-(delta * delta) / 3.4)
+                bh = 3.2 + energy * 10.2 * tail_fade
+                bx = start_x + i * (bar_w + gap)
+                if energy > 0.72:
+                    p.setBrush(gold_bright)
+                    p.drawRoundedRect(QRectF(bx, cy - bh * 0.5, bar_w, bh), bar_w * 0.5, bar_w * 0.5)
+                    core_h = max(2.0, bh * 0.46)
+                    p.setBrush(gold_core)
+                    p.drawRoundedRect(QRectF(bx, cy - core_h * 0.5, bar_w, core_h), bar_w * 0.5, bar_w * 0.5)
+                elif energy > 0.35:
+                    p.setBrush(gold_bright)
+                    p.drawRoundedRect(QRectF(bx, cy - bh * 0.5, bar_w, bh), bar_w * 0.5, bar_w * 0.5)
+                elif energy > 0.14:
+                    p.setBrush(gold_main)
+                    p.drawRoundedRect(QRectF(bx, cy - bh * 0.5, bar_w, bh), bar_w * 0.5, bar_w * 0.5)
+                else:
+                    p.setBrush(gold_dim)
+                    p.drawRoundedRect(QRectF(bx, cy - bh * 0.5, bar_w, bh), bar_w * 0.5, bar_w * 0.5)
         elif is_recog:
             # 方案 B 识别中：9 根细密高频解码柱 + 流金游标高速扫频锁相重组（强转码感、零文字）
             p.setPen(Qt.PenStyle.NoPen)
@@ -2855,8 +2850,12 @@ def main() -> int:
         return 0
 
     mutex_name = "Global\\RimeXuanjinFloatingBarMutex_v4"
-    h = ctypes.windll.kernel32.CreateMutexW(None, False, mutex_name)
-    if ctypes.windll.kernel32.GetLastError() == 183:
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    _k32.CreateMutexW.restype = wintypes.HANDLE
+    h = _k32.CreateMutexW(None, False, mutex_name)
+    _err = ctypes.get_last_error()
+    if (not h) or _err in (5, 183):
         if "--open-kb" in sys.argv:
             try:
                 import socket

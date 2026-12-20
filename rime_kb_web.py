@@ -456,13 +456,47 @@ class WebKeyboardWindow(QWidget):
         except Exception:
             pass
 
+    def _is_topmost_or_fullscreen_overlay(self, hwnd: int) -> bool:
+        """检测前台窗口是否为置顶浮层（如 QQ/微信/系统截屏、开始菜单）或全屏独占窗口，避免抢置顶导致截屏卡死。"""
+        try:
+            ex_style = int(user32.GetWindowLongW(hwnd, GWL_EXSTYLE))
+            if ex_style & 0x00000008:  # WS_EX_TOPMOST
+                return True
+            rect = wintypes.RECT()
+            if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                return False
+            hmon = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+            if not hmon:
+                return False
+
+            class MONITORINFO(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.DWORD),
+                    ("rcMonitor", wintypes.RECT),
+                    ("rcWork", wintypes.RECT),
+                    ("dwFlags", wintypes.DWORD),
+                ]
+
+            mi = MONITORINFO()
+            mi.cbSize = ctypes.sizeof(MONITORINFO)
+            if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                mon_w = mi.rcMonitor.right - mi.rcMonitor.left
+                mon_h = mi.rcMonitor.bottom - mi.rcMonitor.top
+                win_w = rect.right - rect.left
+                win_h = rect.bottom - rect.top
+                if mon_w > 0 and mon_h > 0 and win_w >= mon_w - 4 and win_h >= mon_h - 4:
+                    return True
+        except Exception:
+            pass
+        return False
+
     def _track_foreground_window(self) -> None:
         try:
             fg = int(user32.GetForegroundWindow())
             if fg and user32.IsWindow(fg) and self._hwnd_pid(fg) != self._my_pid:
                 changed = (fg != self._last_target_hwnd)
                 self._last_target_hwnd = fg
-                if changed and self.isVisible():
+                if changed and self.isVisible() and not self._is_topmost_or_fullscreen_overlay(fg):
                     self._ensure_topmost()
         except Exception:
             pass
@@ -667,8 +701,12 @@ def main() -> int:
         return 0
 
     mutex_name = "Global\\RimeXuanjinWebKeyboardMutex_v1"
-    h = ctypes.windll.kernel32.CreateMutexW(None, False, mutex_name)
-    if ctypes.windll.kernel32.GetLastError() == 183:
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    _k32.CreateMutexW.restype = wintypes.HANDLE
+    h = _k32.CreateMutexW(None, False, mutex_name)
+    _err = ctypes.get_last_error()
+    if (not h) or _err in (5, 183):
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         cmd = b"show" if "--show" in sys.argv else b"toggle"
         s.sendto(cmd, ("127.0.0.1", KB_UDP_PORT))
