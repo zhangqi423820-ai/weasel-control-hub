@@ -1,28 +1,30 @@
-"""小狼毫输入法中枢 v3 — 同源复用 AGY 启动台「素玄 · 国潮鎏金」视觉系统（高性能缓存、零卡顿异步部署、全项核验）."""
+"""小狼毫输入法中枢 v4 — 100% 独立运行「素玄 · 国潮鎏金」视觉系统（零外部依赖、预烘焙 2x 底图、全项核验）."""
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
+import winreg
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-AGY_DIR = Path(r"D:\ai\AGY\tools\AGYLauncher")
-if str(AGY_DIR) not in sys.path:
-    sys.path.insert(0, str(AGY_DIR))
-
-from PySide6.QtCore import QPoint, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
+from PySide6.QtNetwork import QHostAddress, QUdpSocket
 from PySide6.QtWidgets import (
     QApplication,
+    QDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QScrollArea,
     QSlider,
@@ -30,27 +32,32 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from icons import draw_svg_on_painter
-import sketch_ui
-from rime_icons import RIME_SVGS, draw_rime_svg
+from rime_icons import draw_rime_svg
+from rime_voice import (
+    ASR_PRESET_MAP,
+    MicLevelTester,
+    load_voice_secrets,
+    save_voice_secrets,
+    test_asr_connection,
+)
 
 
 def _draw_any_svg(painter: QPainter, name: str, rect: QRectF, color: QColor) -> None:
-    if name in RIME_SVGS:
-        draw_rime_svg(painter, name, rect, color)
-    else:
-        draw_svg_on_painter(painter, name, rect, color)
+    draw_rime_svg(painter, name, rect, color)
 
-RIME_DIR = Path(r"D:\ai\AGY\projects\Rime输入法DIY")
+
+RIME_DIR = Path(__file__).resolve().parent
+ASSETS_DIR = RIME_DIR / "assets"
 HUB_CFG = RIME_DIR / "hub_state.json"
 WEASEL_YAML = RIME_DIR / "weasel.custom.yaml"
 DEFAULT_YAML = RIME_DIR / "default.custom.yaml"
 CUSTOM_PHRASE = RIME_DIR / "custom_phrase.txt"
-AGY_CFG = AGY_DIR / "launcher_config.json"
 
 WEASEL_DIR = Path(r"C:\Program Files\Rime\weasel-0.18.0")
 WEASEL_DEPLOYER = WEASEL_DIR / "WeaselDeployer.exe"
 WEASEL_SERVER = WEASEL_DIR / "WeaselServer.exe"
+AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_REG_NAME = "RimeXuanjinBar"
 
 PALETTES = {
     "day": {
@@ -66,6 +73,9 @@ PALETTES = {
         "surface_alt": "rgba(246, 239, 226, 224)",
         "surface_hover": "rgba(240, 232, 215, 242)",
         "divider": "#E5D8B8",
+        "line_soft": "rgba(181, 143, 68, 0.24)",
+        "line_active": "rgba(181, 143, 68, 0.78)",
+        "sel_bg": "rgba(181, 143, 68, 0.12)",
         "scroll": "#C29F56",
     },
     "night": {
@@ -81,6 +91,9 @@ PALETTES = {
         "surface_alt": "rgba(28, 34, 44, 224)",
         "surface_hover": "rgba(38, 45, 58, 242)",
         "divider": "#3F3727",
+        "line_soft": "rgba(216, 186, 119, 0.18)",
+        "line_active": "rgba(216, 186, 119, 0.76)",
+        "sel_bg": "rgba(216, 186, 119, 0.13)",
         "scroll": "#CEB47A",
     },
 }
@@ -128,25 +141,70 @@ DEFAULT_STATE = {
     "ascii_punct": False,
     "full_shape": False,
     "inline_preedit": True,
-    "always_on_top": False,
+    "kb_switch": "brown",
+    "kb_hover_snd": "silk",
+    "kb_fx": "off",
+    "kb_scale_pct": 100,
+    "voice_provider": "moss",
+    "voice_mode": "free",
+    "autostart": True,
+    "always_on_top": True,
 }
 
 
-AGY_CFG = Path(r"D:\ai\AGY\tools\AGYLauncher\launcher_config.json")
 BAR_SYNC_PORT = 47891
+HUB_UDP_PORT = 47893
 
 
-def read_agy_launcher_theme() -> Tuple[str, str]:
-    """仅当用户主动开启「跟随启动台」时读取 AGY 启动台当前素/玄主题。"""
+def read_windows_system_theme() -> str:
+    """读取 Windows 11 系统浅色/深色主题（AppsUseLightTheme）。"""
     try:
-        if AGY_CFG.exists():
-            d = json.loads(AGY_CFG.read_text(encoding="utf-8"))
-            s = d.get("settings") or {}
-            t = s.get("theme", "night")
-            return ("day" if t == "day" else "night"), str(s.get("ui_font") or "Microsoft YaHei UI")
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        ) as k:
+            val, _ = winreg.QueryValueEx(k, "AppsUseLightTheme")
+            return "day" if int(val) == 1 else "night"
+    except Exception:
+        return "night"
+
+
+def get_autostart_enabled() -> bool:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, winreg.KEY_READ) as k:
+            val, _ = winreg.QueryValueEx(k, AUTOSTART_REG_NAME)
+            return bool(str(val).strip())
+    except Exception:
+        return False
+
+
+def set_autostart_enabled(enabled: bool) -> None:
+    """管理当前用户的 Windows 开机自启注册表项，并同步停用旧计划任务防止冲突。"""
+    pyw = Path(sys.executable).with_name("pythonw.exe")
+    exe = str(pyw if pyw.exists() else Path(sys.executable))
+    bar_script = str(RIME_DIR / "rime_bar.py")
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, winreg.KEY_SET_VALUE) as k:
+            if enabled:
+                winreg.SetValueEx(k, AUTOSTART_REG_NAME, 0, winreg.REG_SZ, f'"{exe}" "{bar_script}"')
+            else:
+                try:
+                    winreg.DeleteValue(k, AUTOSTART_REG_NAME)
+                except FileNotFoundError:
+                    pass
     except Exception:
         pass
-    return "night", "Microsoft YaHei UI"
+    # 若存在历史旧计划任务，在关闭自启时静默停用，避免开机重复拉起
+    if not enabled:
+        try:
+            subprocess.Popen(
+                ["schtasks", "/Change", "/TN", "RimeBar_AGY", "/DISABLE"],
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
 
 
 def notify_bar_theme_sync(dn: str, mode: str) -> None:
@@ -170,6 +228,13 @@ def load_state() -> Dict:
                 st.update(saved)
     except Exception:
         pass
+    if st.get("voice_mode") not in ("free", "click"):
+        st["voice_mode"] = "free"
+    try:
+        sc = max(50, min(150, int(st.get("kb_scale_pct", 100))))
+        st["kb_scale_pct"] = 50 + int(round((sc - 50) / 5.0)) * 5
+    except Exception:
+        st["kb_scale_pct"] = 100
     return st
 
 
@@ -181,7 +246,7 @@ def resolve_day_night(st: Dict) -> str:
     mode = st.get("appearance_mode", "night")
     if mode in ("day", "night"):
         return mode
-    return read_agy_launcher_theme()[0]
+    return read_windows_system_theme()
 
 
 def hex_to_argb(hex_rgb: str, alpha_pct: int = 100) -> str:
@@ -266,8 +331,8 @@ def build_rime_configs(st: Dict) -> None:
     skin_label = SKIN_NAMES.get(hl, "素玄·鎏金")
     weasel_yaml = f"""patch:
   style:
-    color_scheme: agy_active
-    color_scheme_dark: agy_active
+    color_scheme: xuanjin_active
+    color_scheme_dark: xuanjin_active
     horizontal: {horiz}
     inline_preedit: {inline_pre}
     display_tray_icon: false
@@ -295,8 +360,8 @@ def build_rime_configs(st: Dict) -> None:
       shadow_offset_y: 2
 
   preset_color_schemes:
-    agy_active:
-      name: "AGY {skin_label}"
+    xuanjin_active:
+      name: "素玄 {skin_label}"
       color_format: argb
       back_color: {back}
       border_color: {border}
@@ -410,6 +475,18 @@ def _parse_rgba(s: str) -> QColor:
     return QColor(s)
 
 
+def notify_kb_setting(msg: str) -> None:
+    """毫秒级通过本地 UDP 47892 将轴体/语音引擎热同步到素玄软键盘。"""
+    try:
+        import socket
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setblocking(False)
+        s.sendto(msg.encode("utf-8"), ("127.0.0.1", 47892))
+        s.close()
+    except Exception:
+        pass
+
+
 class SmoothScrollArea(QScrollArea):
     """60fps 阻尼惯性平滑滚轮区域，彻底消除半透明窗口滚轮顿挫感。"""
 
@@ -487,10 +564,10 @@ class SvgIconButton(QPushButton):
     def set_colors(self, pal: Dict, active: bool = False) -> None:
         self._icon_color = QColor(pal["gold"] if active else pal["ink_soft"])
         self._hover_color = QColor(pal["gold"])
-        bd = pal["gold"] if active else pal["divider"]
+        bd = pal["line_active"] if active else pal["line_soft"]
         self.setStyleSheet(
-            f"QPushButton {{ background: {pal['surface']}; border: 1px solid {bd}; border-radius: 7px; }}"
-            f"QPushButton:hover {{ border-color: {pal['gold']}; background: {pal['surface_hover']}; }}"
+            f"QPushButton {{ background: {pal['surface']}; border: 1px solid {bd}; border-radius: 6px; }}"
+            f"QPushButton:hover {{ border-color: {pal['line_active']}; background: {pal['surface_hover']}; }}"
         )
         self.update()
 
@@ -510,7 +587,7 @@ class SvgIconButton(QPushButton):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         pad = 6.0
         r = QRectF(pad, pad, self.width() - pad * 2, self.height() - pad * 2)
-        draw_svg_on_painter(p, self._icon_name, r, self._hover_color if self._hovered else self._icon_color)
+        draw_rime_svg(p, self._icon_name, r, self._hover_color if self._hovered else self._icon_color)
 
 
 class AgyPopupList(QWidget):
@@ -527,8 +604,8 @@ class AgyPopupList(QWidget):
             b.setFixedHeight(30)
             if val == current_val:
                 b.setStyleSheet(
-                    f"QPushButton {{ background: {pal['surface_hover']}; color: {pal['gold']}; border: 1px solid {pal['gold']}; "
-                    f"border-radius: 6px; text-align: left; padding: 0 10px; font-family: '{ui_font}'; font-size: 12px; font-weight: bold; }}"
+                    f"QPushButton {{ background: {pal['surface_hover']}; color: {pal['gold']}; border: 1px solid {pal['line_active']}; "
+                    f"border-radius: 6px; text-align: left; padding: 0 10px; font-family: '{ui_font}'; font-size: 12px; font-weight: 500; }}"
                 )
             else:
                 b.setStyleSheet(
@@ -561,7 +638,7 @@ class AgyDropdownButton(QPushButton):
         self._pal = PALETTES["night"]
         self._ui_font = "Microsoft YaHei UI"
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFixedHeight(30)
+        self.setFixedHeight(28)
         self.setMinimumWidth(198)
         self.clicked.connect(self._open_popup)
         self._sync_text()
@@ -574,9 +651,9 @@ class AgyDropdownButton(QPushButton):
         self._pal = pal
         self._ui_font = ui_font
         self.setStyleSheet(
-            f"QPushButton {{ background: {pal['surface']}; color: {pal['ink']}; border: 1px solid {pal['divider']}; "
-            f"border-radius: 7px; text-align: center; padding: 0 18px 0 22px; font-family: '{ui_font}'; font-size: 12px; }}"
-            f"QPushButton:hover {{ border-color: {pal['gold']}; background: {pal['surface_hover']}; }}"
+            f"QPushButton {{ background: {pal['surface']}; color: {pal['ink']}; border: 1px solid {pal['line_soft']}; "
+            f"border-radius: 6px; text-align: center; padding: 0 18px 0 22px; font-family: '{ui_font}'; font-size: 12px; }}"
+            f"QPushButton:hover {{ border-color: {pal['line_active']}; background: {pal['surface_hover']}; }}"
         )
         self.update()
 
@@ -584,7 +661,7 @@ class AgyDropdownButton(QPushButton):
         super().paintEvent(event)
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        draw_svg_on_painter(p, "chevron_down", QRectF(10, 9, 12, 12), QColor(self._pal["ink_soft"]))
+        draw_rime_svg(p, "chevron_down", QRectF(10, 9, 12, 12), QColor(self._pal["ink_soft"]))
 
     def _open_popup(self) -> None:
         pop = AgyPopupList(self.window(), self._options, self._value, self._pal, self._ui_font, self._pick)
@@ -610,7 +687,7 @@ class AgyToggleRow(QWidget):
         self._ui_font = "Microsoft YaHei UI"
         self._hovered = False
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFixedHeight(34)
+        self.setFixedHeight(31)
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(10, 0, 12, 0)
@@ -667,12 +744,12 @@ class AgyToggleRow(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         r = QRectF(0.5, 0.5, self.width() - 1, self.height() - 1)
         path = QPainterPath()
-        path.addRoundedRect(r, 7, 7)
+        path.addRoundedRect(r, 6, 6)
         bg = self._pal["surface_hover"] if self._hovered else self._pal["surface"]
         p.fillPath(path, _parse_rgba(bg))
-        bd = QColor(self._pal["gold"] if self._hovered else self._pal["divider"])
-        bd.setAlpha(180 if self._hovered else 120)
-        p.setPen(QPen(bd, 1.0))
+        bd = QColor(self._pal["gold"] if self._hovered else self._pal["gold"])
+        bd.setAlpha(155 if self._hovered else 54)
+        p.setPen(QPen(bd, 0.9))
         p.drawPath(path)
 
     def mousePressEvent(self, event):
@@ -689,15 +766,15 @@ class AgyActionButton(QPushButton):
         self._pal = PALETTES["night"]
         self._hovered = False
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFixedHeight(34)
+        self.setFixedHeight(31)
         self.clicked.connect(on_click)
 
     def apply_style(self, pal: Dict, ui_font: str) -> None:
         self._pal = pal
         self.setStyleSheet(
-            f"QPushButton {{ background: {pal['surface']}; color: {pal['ink']}; border: 1px solid {pal['divider']}; "
-            f"border-radius: 8px; text-align: left; padding-left: 26px; font-family: '{ui_font}'; font-size: 12px; }}"
-            f"QPushButton:hover {{ border-color: {pal['gold']}; color: {pal['gold']}; background: {pal['surface_hover']}; }}"
+            f"QPushButton {{ background: {pal['surface']}; color: {pal['ink']}; border: 1px solid {pal['line_soft']}; "
+            f"border-radius: 6px; text-align: left; padding-left: 26px; font-family: '{ui_font}'; font-size: 12px; }}"
+            f"QPushButton:hover {{ border-color: {pal['line_active']}; color: {pal['gold']}; background: {pal['surface_hover']}; }}"
         )
         self.update()
 
@@ -719,17 +796,741 @@ class AgyActionButton(QPushButton):
         _draw_any_svg(p, self._icon_name, QRectF(10, 10, 14, 14), c)
 
 
+class InkBrushSlider(QSlider):
+    """素玄水墨枯笔滑块：纤细基准线 + 两端微锚点 + 可选刻度段落吸附 + 飞白枯笔墨迹 + 精致菱形锚点。"""
+
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        step_size: int = 1,
+        show_ticks: bool = False,
+    ) -> None:
+        super().__init__(Qt.Orientation.Horizontal, parent)
+        self._pal = PALETTES["night"]
+        self._dn = "night"
+        self._hovered = False
+        self._pressed = False
+        self._step_size = max(1, int(step_size))
+        self._show_ticks = bool(show_ticks)
+        self.setSingleStep(self._step_size)
+        self.setPageStep(self._step_size * 2)
+        self.setFixedHeight(22)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def apply_style(self, pal: Dict, dn: str) -> None:
+        self._pal = pal
+        self._dn = dn
+        self.update()
+
+    def _track_bounds(self) -> Tuple[float, float, float]:
+        pad = 9.0
+        x0 = pad
+        x1 = max(x0 + 1.0, float(self.width()) - pad)
+        cy = float(self.height()) * 0.5
+        return x0, x1, cy
+
+    def _snap_val(self, raw: float) -> int:
+        lo, hi = self.minimum(), self.maximum()
+        step = self._step_size
+        if step > 1:
+            snapped = lo + int(round((raw - lo) / float(step))) * step
+        else:
+            snapped = int(round(raw))
+        return max(lo, min(hi, snapped))
+
+    def _value_from_x(self, px: float) -> int:
+        x0, x1, _ = self._track_bounds()
+        ratio = max(0.0, min(1.0, (px - x0) / (x1 - x0)))
+        lo, hi = self.minimum(), self.maximum()
+        return self._snap_val(lo + ratio * (hi - lo))
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y()
+        if delta != 0:
+            step = self._step_size if delta > 0 else -self._step_size
+            self.setValue(self._snap_val(self.value() + step))
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+            self.setValue(self._value_from_x(event.position().x()))
+            self.update()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._pressed and (event.buttons() & Qt.MouseButton.LeftButton):
+            self.setValue(self._value_from_x(event.position().x()))
+            self.update()
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = False
+            self.update()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        x0, x1, cy = self._track_bounds()
+        span = x1 - x0
+        lo, hi = self.minimum(), self.maximum()
+        ratio = 0.0 if hi <= lo else max(0.0, min(1.0, (self.value() - lo) / float(hi - lo)))
+        hx = x0 + span * ratio
+
+        disabled = not self.isEnabled()
+        alpha_mul = 0.36 if disabled else 1.0
+
+        # 1. 纤细基准线 + 段落刻度 / 两端微锚点
+        base_c = QColor(self._pal["divider"])
+        base_c.setAlpha(int(195 * alpha_mul))
+        p.setPen(QPen(base_c, 1.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(x0, cy), QPointF(x1, cy))
+
+        if self._show_ticks and self._step_size > 1 and hi > lo:
+            mid_val = (lo + hi) // 2
+            cur_val = self.value()
+            v = lo
+            while v <= hi:
+                tx = x0 + span * ((v - lo) / float(hi - lo))
+                is_major = v in (lo, mid_val, hi)
+                half_h = 3.6 if is_major else 1.9
+                tc = QColor(self._pal["gold"] if (is_major or v <= cur_val) else self._pal["divider"])
+                tc.setAlpha(int((165 if is_major else (118 if v <= cur_val else 96)) * alpha_mul))
+                p.setPen(QPen(tc, 1.15 if is_major else 0.85, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawLine(QPointF(tx, cy - half_h), QPointF(tx, cy + half_h))
+                v += self._step_size
+        else:
+            tick_c = QColor(self._pal["gold"])
+            tick_c.setAlpha(int(115 * alpha_mul))
+            p.setPen(QPen(tick_c, 1.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(QPointF(x0, cy - 2.6), QPointF(x0, cy + 2.6))
+            p.drawLine(QPointF(x1, cy - 2.6), QPointF(x1, cy + 2.6))
+
+        # 2. 水墨枯笔 / 飞白笔触（已选段：主笔锋渐收 + 上下干擦飞白丝）
+        active_len = hx - x0
+        if active_len > 1.5:
+            if self._dn == "day":
+                ink_main = QColor("#3B3124")
+                ink_wisp = QColor("#B58F44")
+            else:
+                ink_main = QColor("#D8BA77")
+                ink_wisp = QColor("#F2DAA0")
+
+            # 主枯笔：分段绘制以形成自然顿笔起势与行笔收锋
+            segs = max(6, int(active_len / 5.5))
+            for i in range(segs):
+                t0 = i / float(segs)
+                t1 = (i + 1) / float(segs)
+                sx0 = x0 + active_len * t0
+                sx1 = x0 + active_len * t1
+                # 起笔微顿(2.1px) -> 中段行笔 -> 末端略收(1.2px)，夹杂极细微起伏
+                w = (2.15 - 0.85 * t0) + (0.22 if (i % 3 == 0) else -0.14)
+                a = int((220 - 45 * t0 - (28 if i % 4 == 2 else 0)) * alpha_mul)
+                c = QColor(ink_main)
+                c.setAlpha(max(50, min(255, a)))
+                p.setPen(QPen(c, max(0.85, w), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                y_off = 0.25 if (i % 2 == 0) else -0.2
+                p.drawLine(QPointF(sx0, cy + y_off * 0.4), QPointF(sx1, cy - y_off * 0.35))
+
+            # 上下飞白干擦笔毛丝（确定性断续短丝，还原宣纸枯笔飞白质感）
+            bristle_c = QColor(ink_wisp)
+            bristle_c.setAlpha(int(148 * alpha_mul))
+            p.setPen(QPen(bristle_c, 0.72, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            cursor = x0 + 2.0
+            idx = 0
+            while cursor < hx - 3.0:
+                dash = 4.2 + (idx % 3) * 2.4
+                gap = 2.6 + ((idx + 1) % 3) * 1.9
+                ex = min(hx - 1.5, cursor + dash)
+                if ex > cursor + 0.8:
+                    dy = -1.55 if (idx % 2 == 0) else 1.55
+                    p.drawLine(QPointF(cursor, cy + dy), QPointF(ex, cy + dy * 0.85))
+                cursor += dash + gap
+                idx += 1
+
+        # 3. 精致菱形锚点（悬停/拖动微光 + 纸底描金菱形 + 实心锚核）
+        r = 5.3 if (self._hovered or self._pressed) else 4.6
+        if (self._hovered or self._pressed) and not disabled:
+            halo_c = QColor(self._pal["gold"])
+            halo_c.setAlpha(68 if self._pressed else 42)
+            p.setPen(QPen(halo_c, 1.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            halo = QPolygonF([
+                QPointF(hx, cy - (r + 2.4)),
+                QPointF(hx + (r + 2.4), cy),
+                QPointF(hx, cy + (r + 2.4)),
+                QPointF(hx - (r + 2.4), cy),
+            ])
+            p.drawPolygon(halo)
+
+        diamond = QPolygonF([
+            QPointF(hx, cy - r),
+            QPointF(hx + r, cy),
+            QPointF(hx, cy + r),
+            QPointF(hx - r, cy),
+        ])
+        fill_c = QColor(self._pal["paper"])
+        fill_c.setAlpha(int(245 * alpha_mul))
+        rim_c = QColor(self._pal["gold_hi"] if (self._hovered or self._pressed) else self._pal["gold"])
+        rim_c.setAlpha(int(235 * alpha_mul))
+        p.setBrush(fill_c)
+        p.setPen(QPen(rim_c, 1.25, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.MiterJoin))
+        p.drawPolygon(diamond)
+
+        core_r = 1.9 if (self._hovered or self._pressed) else 1.6
+        core_c = QColor(self._pal["ink"] if self._dn == "day" else self._pal["gold_hi"])
+        core_c.setAlpha(int(235 * alpha_mul))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(core_c)
+        p.drawEllipse(QPointF(hx, cy), core_r, core_r)
+
+
+class MicMeterWidget(QWidget):
+    """素玄实时麦克风拾音能量条（含金色阈值标尺，用户一眼看清静音底噪与人声跨线状态）."""
+
+    MAX_RMS = 0.060
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._pal = PALETTES["night"]
+        self._dn = "night"
+        self._rms = 0.0
+        self._peak = 0.0
+        self._threshold = 0.012
+        self._active = False
+        self.setFixedHeight(22)
+
+    def apply_style(self, pal: Dict, dn: str) -> None:
+        self._pal = pal
+        self._dn = dn
+        self.update()
+
+    def set_active(self, active: bool) -> None:
+        self._active = bool(active)
+        if not self._active:
+            self._rms = 0.0
+            self._peak = 0.0
+        self.update()
+
+    def set_threshold(self, thr: float) -> None:
+        self._threshold = max(0.001, min(self.MAX_RMS, float(thr)))
+        self.update()
+
+    def set_rms(self, rms: float) -> None:
+        v = max(0.0, float(rms))
+        self._rms = v
+        self._peak = max(v, self._peak * 0.88)
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w = float(self.width())
+        h = float(self.height())
+        bar_rect = QRectF(1.0, 4.0, max(10.0, w - 2.0), h - 8.0)
+
+        # 底槽
+        bg_path = QPainterPath()
+        bg_path.addRoundedRect(bar_rect, 4.0, 4.0)
+        p.fillPath(bg_path, _parse_rgba(self._pal["surface_alt"]))
+        bd = QColor(self._pal["gold"])
+        bd.setAlpha(72)
+        p.setPen(QPen(bd, 0.9))
+        p.drawPath(bg_path)
+
+        # 能量柱
+        ratio = min(1.0, self._rms / self.MAX_RMS)
+        if self._active and ratio > 0.005:
+            fw = max(3.0, (bar_rect.width() - 2.0) * ratio)
+            fill_r = QRectF(bar_rect.left() + 1.0, bar_rect.top() + 1.0, fw, bar_rect.height() - 2.0)
+            above = self._rms >= self._threshold
+            if above:
+                fc = QColor(self._pal["gold_hi"] if self._dn == "night" else self._pal["gold"])
+                fc.setAlpha(225)
+            else:
+                fc = QColor(self._pal["ink_muted"])
+                fc.setAlpha(155)
+            fp = QPainterPath()
+            fp.addRoundedRect(fill_r, 3.0, 3.0)
+            p.fillPath(fp, fc)
+
+        # 峰值微线
+        if self._active and self._peak > 0.001:
+            pr = min(1.0, self._peak / self.MAX_RMS)
+            px = bar_rect.left() + 1.0 + (bar_rect.width() - 2.0) * pr
+            pc = QColor(self._pal["gold_hi"] if self._peak >= self._threshold else self._pal["ink_soft"])
+            pc.setAlpha(175)
+            p.setPen(QPen(pc, 1.2))
+            p.drawLine(QPointF(px, bar_rect.top() + 1.5), QPointF(px, bar_rect.bottom() - 1.5))
+
+        # 拾音阈值竖向金线标尺 + 顶菱形
+        tr = max(0.0, min(1.0, self._threshold / self.MAX_RMS))
+        tx = bar_rect.left() + 1.0 + (bar_rect.width() - 2.0) * tr
+        tc = QColor(self._pal["gold_hi"] if self._dn == "night" else "#9E701C")
+        tc.setAlpha(235)
+        p.setPen(QPen(tc, 1.4))
+        p.drawLine(QPointF(tx, 2.0), QPointF(tx, h - 2.0))
+        cap = QPolygonF([
+            QPointF(tx, 0.5),
+            QPointF(tx + 2.8, 3.2),
+            QPointF(tx, 5.8),
+            QPointF(tx - 2.8, 3.2),
+        ])
+        p.setBrush(tc)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawPolygon(cap)
+
+
+class VoiceSettingsDialog(QDialog):
+    """素玄语音识别自定义设置弹窗（国潮云纹底图 + 水墨枯笔滑块 + 实时试麦能量条与底噪自动校准）."""
+
+    test_done = Signal(bool, str)
+    rms_ready = Signal(float)
+
+    def __init__(self, parent: QWidget, provider: str, dn: str, pal: Dict, ui_font: str) -> None:
+        super().__init__(parent)
+        self._provider = provider if provider in ASR_PRESET_MAP else "moss"
+        self._dn = dn
+        self._pal = pal
+        self._ui_font = ui_font
+        self._drag_pos: Optional[QPoint] = None
+        self._sec = load_voice_secrets()
+        self._preset = ASR_PRESET_MAP[self._provider]
+        self._bg_pix: Optional[QPixmap] = None
+        self._sec_labels: List[QLabel] = []
+        self._row_icons: List[SvgIconWidget] = []
+        self._labels: List[QLabel] = []
+        self._val_labels: List[QLabel] = []
+        self._ink_sliders: List[InkBrushSlider] = []
+        self._mic_tester = MicLevelTester(lambda r: self.rms_ready.emit(r))
+        self._calibrating = False
+        self._calib_samples: List[float] = []
+        self._calib_timer = QTimer(self)
+        self._calib_timer.setSingleShot(True)
+        self._calib_timer.timeout.connect(self._finish_auto_calib)
+
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.Dialog
+            | Qt.WindowType.WindowStaysOnTopHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setModal(True)
+        self.setFixedWidth(420)
+
+        self.test_done.connect(self._on_test_done)
+        self.rms_ready.connect(self._on_mic_rms)
+        self._build_ui()
+        self._apply_styles()
+
+    def _add_sec(self, lay: QVBoxLayout, title: str) -> None:
+        lbl = QLabel(title)
+        lbl.setFixedHeight(22)
+        lay.addWidget(lbl)
+        self._sec_labels.append(lbl)
+
+    def _add_ink_slider_row(
+        self,
+        lay: QVBoxLayout,
+        ico_name: str,
+        title: str,
+        lo: int,
+        hi: int,
+        val: int,
+        fmt: Callable[[int], str],
+    ) -> Tuple[InkBrushSlider, QLabel]:
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        iw = SvgIconWidget(ico_name, 14)
+        tl = QLabel(title)
+        tl.setFixedWidth(84)
+        sl = InkBrushSlider()
+        sl.setRange(lo, hi)
+        sl.setValue(max(lo, min(hi, int(val))))
+        vl = QLabel(fmt(sl.value()))
+        vl.setFixedWidth(48)
+        vl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        sl.valueChanged.connect(lambda v, l=vl, fn=fmt: l.setText(fn(v)))
+        row.addWidget(iw)
+        row.addWidget(tl)
+        row.addWidget(sl, 1)
+        row.addWidget(vl)
+        lay.addLayout(row)
+        self._row_icons.append(iw)
+        self._labels.append(tl)
+        self._val_labels.append(vl)
+        self._ink_sliders.append(sl)
+        return sl, vl
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(9)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
+        self._ico = SvgIconWidget("voice_mic", 17)
+        self._title = QLabel(f"语音自定义 · {self._preset['label']}")
+        self._close_btn = SvgIconButton("close", "关闭")
+        self._close_btn.clicked.connect(self.reject)
+        hdr.addWidget(self._ico)
+        hdr.addWidget(self._title)
+        hdr.addStretch()
+        hdr.addWidget(self._close_btn)
+        root.addLayout(hdr)
+
+        # 分区一：接口凭证
+        self._add_sec(root, "接口与凭证")
+
+        k_row = QHBoxLayout()
+        k_row.setSpacing(6)
+        k_ico = SvgIconWidget("settings", 14)
+        k_lbl = QLabel("API Key")
+        k_lbl.setFixedWidth(64)
+        self._row_icons.append(k_ico)
+        self._labels.append(k_lbl)
+        self.key_edit = QLineEdit(str((self._sec.get("keys") or {}).get(self._provider, "")))
+        self.key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.key_edit.setPlaceholderText("仅存本机，不上传开源仓库")
+        self.key_edit.setFixedHeight(29)
+        self.eye_btn = QPushButton("显示")
+        self.eye_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.eye_btn.setFixedSize(48, 29)
+        self.eye_btn.clicked.connect(self._toggle_key_vis)
+        k_row.addWidget(k_ico)
+        k_row.addWidget(k_lbl)
+        k_row.addWidget(self.key_edit, 1)
+        k_row.addWidget(self.eye_btn)
+        root.addLayout(k_row)
+
+        u_row = QHBoxLayout()
+        u_row.setSpacing(6)
+        u_ico = SvgIconWidget("layers", 14)
+        u_lbl = QLabel("接口地址")
+        u_lbl.setFixedWidth(64)
+        self._row_icons.append(u_ico)
+        self._labels.append(u_lbl)
+        self.url_edit = QLineEdit(
+            str(self._sec.get("custom_url", "")) if self._provider == "custom" else self._preset["base_url"]
+        )
+        self.url_edit.setReadOnly(self._provider != "custom")
+        self.url_edit.setPlaceholderText("https://.../v1/audio/transcriptions")
+        self.url_edit.setFixedHeight(28)
+        u_row.addWidget(u_ico)
+        u_row.addWidget(u_lbl)
+        u_row.addWidget(self.url_edit, 1)
+        root.addLayout(u_row)
+
+        m_row = QHBoxLayout()
+        m_row.setSpacing(6)
+        m_ico = SvgIconWidget("edit", 14)
+        m_lbl = QLabel("模型名称")
+        m_lbl.setFixedWidth(64)
+        self._row_icons.append(m_ico)
+        self._labels.append(m_lbl)
+        self.model_edit = QLineEdit(
+            str(self._sec.get("custom_model", "whisper-1")) if self._provider == "custom" else self._preset["model"]
+        )
+        self.model_edit.setReadOnly(self._provider != "custom")
+        self.model_edit.setFixedHeight(28)
+        m_row.addWidget(m_ico)
+        m_row.addWidget(m_lbl)
+        m_row.addWidget(self.model_edit, 1)
+        root.addLayout(m_row)
+
+        self._div = QFrame()
+        self._div.setFixedHeight(1)
+        root.addWidget(self._div)
+
+        # 分区二：实时试麦与断句习惯
+        self._add_sec(root, "实时试麦与断句习惯")
+
+        meter_row = QHBoxLayout()
+        meter_row.setSpacing(8)
+        self.mic_meter = MicMeterWidget()
+        self.mic_val_lbl = QLabel("未监听")
+        self.mic_val_lbl.setFixedWidth(86)
+        self.mic_val_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._val_labels.append(self.mic_val_lbl)
+        meter_row.addWidget(self.mic_meter, 1)
+        meter_row.addWidget(self.mic_val_lbl)
+        root.addLayout(meter_row)
+
+        mic_btn_row = QHBoxLayout()
+        mic_btn_row.setSpacing(8)
+        self.mic_test_btn = QPushButton("开始试麦")
+        self.mic_test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.mic_test_btn.setFixedHeight(28)
+        self.mic_test_btn.clicked.connect(self._toggle_mic_test)
+
+        self.calib_btn = QPushButton("自动校准底噪")
+        self.calib_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.calib_btn.setFixedHeight(28)
+        self.calib_btn.clicked.connect(self._start_auto_calib)
+
+        mic_btn_row.addWidget(self.mic_test_btn, 1)
+        mic_btn_row.addWidget(self.calib_btn, 1)
+        root.addLayout(mic_btn_row)
+
+        vad_int = int(round(float(self._sec.get("vad_threshold", 0.012)) * 1000))
+        self.vad_sl, _ = self._add_ink_slider_row(
+            root, "sliders", "拾音阈值", 2, 60, vad_int, lambda v: f"{v / 1000.0:.3f}",
+        )
+        self.mic_meter.set_threshold(self.vad_sl.value() / 1000.0)
+        self.vad_sl.valueChanged.connect(lambda v: self.mic_meter.set_threshold(v / 1000.0))
+
+        sil_int = int(round(float(self._sec.get("silence_cut_sec", 1.2)) * 10))
+        self.sil_cut_sl, _ = self._add_ink_slider_row(
+            root, "voice_wave", "停顿断句间隔", 6, 40, sil_int, lambda v: f"{v / 10.0:.1f}s",
+        )
+
+        self.status_lbl = QLabel("静音时能量留在金线左侧 · 说话时跨过金线即可自动断句上屏")
+        self.status_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.status_lbl.setFixedHeight(25)
+        root.addWidget(self.status_lbl)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.test_btn = QPushButton("测试连通")
+        self.test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.test_btn.setFixedHeight(31)
+        self.test_btn.clicked.connect(self._run_test)
+
+        self.save_btn = QPushButton("保存设置")
+        self.save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.save_btn.setFixedHeight(31)
+        self.save_btn.clicked.connect(self._save_and_close)
+
+        btn_row.addWidget(self.test_btn, 1)
+        btn_row.addWidget(self.save_btn, 1)
+        root.addLayout(btn_row)
+
+    def _stop_mic_tester(self) -> None:
+        self._calibrating = False
+        self._calib_timer.stop()
+        self._mic_tester.stop()
+        self.mic_meter.set_active(False)
+        self.mic_test_btn.setText("开始试麦")
+        self.calib_btn.setEnabled(True)
+        self.mic_val_lbl.setText("未监听")
+
+    def _toggle_mic_test(self) -> None:
+        if self._mic_tester.is_running:
+            self._stop_mic_tester()
+            self.status_lbl.setText("已停止试麦并释放麦克风")
+            return
+        self._mic_tester.start()
+        self.mic_meter.set_active(True)
+        self.mic_test_btn.setText("停止试麦")
+        self.status_lbl.setText("正在试麦：请正常说话观察能量条是否稳定跨过金线")
+
+    def _start_auto_calib(self) -> None:
+        self._calib_samples.clear()
+        self._calibrating = True
+        self.calib_btn.setEnabled(False)
+        if not self._mic_tester.is_running:
+            self._mic_tester.start()
+            self.mic_meter.set_active(True)
+            self.mic_test_btn.setText("停止试麦")
+        self.status_lbl.setText("请保持安静 1.5 秒，正在自动测量环境底噪...")
+        self._calib_timer.start(1500)
+
+    def _finish_auto_calib(self) -> None:
+        self._calibrating = False
+        self.calib_btn.setEnabled(True)
+        if not self._calib_samples:
+            self.status_lbl.setText("未采到麦克风信号，请检查系统默认输入设备")
+            return
+        avg_r = sum(self._calib_samples) / float(len(self._calib_samples))
+        max_r = max(self._calib_samples)
+        rec = max(0.004, min(0.045, max(max_r * 1.45, avg_r * 1.85, avg_r + 0.004)))
+        rec_int = max(2, min(60, int(round(rec * 1000))))
+        self.vad_sl.setValue(rec_int)
+        self.status_lbl.setText(f"校准完成 · 环境底噪 {avg_r:.3f}，已自动设为阈值 {rec_int / 1000.0:.3f}")
+
+    def _on_mic_rms(self, rms: float) -> None:
+        if not self._mic_tester.is_running:
+            return
+        self.mic_meter.set_rms(rms)
+        thr = self.vad_sl.value() / 1000.0
+        state_txt = "拾音" if rms >= thr else "静音"
+        self.mic_val_lbl.setText(f"{rms:.3f} · {state_txt}")
+        if self._calibrating:
+            self._calib_samples.append(rms)
+
+    def _toggle_key_vis(self) -> None:
+        is_pwd = self.key_edit.echoMode() == QLineEdit.EchoMode.Password
+        self.key_edit.setEchoMode(QLineEdit.EchoMode.Normal if is_pwd else QLineEdit.EchoMode.Password)
+        self.eye_btn.setText("隐藏" if is_pwd else "显示")
+
+    def _collect_and_save(self) -> None:
+        sec = load_voice_secrets()
+        keys = dict(sec.get("keys") or {})
+        keys[self._provider] = self.key_edit.text().strip()
+        sec["provider"] = self._provider
+        sec["keys"] = keys
+        if self._provider == "custom":
+            sec["custom_url"] = self.url_edit.text().strip()
+            sec["custom_model"] = self.model_edit.text().strip() or "whisper-1"
+        sec["vad_threshold"] = round(self.vad_sl.value() / 1000.0, 4)
+        sec["silence_cut_sec"] = round(self.sil_cut_sl.value() / 10.0, 2)
+        save_voice_secrets(sec)
+
+    def _run_test(self) -> None:
+        self._collect_and_save()
+        self.test_btn.setEnabled(False)
+        self.status_lbl.setText("正在测试语音接口连通性...")
+
+        def _worker():
+            ok, msg = test_asr_connection(self._provider)
+            self.test_done.emit(ok, msg)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_test_done(self, ok: bool, msg: str) -> None:
+        self.test_btn.setEnabled(True)
+        self.status_lbl.setText(f"测试通过 · {msg}" if ok else f"连接失败 · {msg[:44]}")
+
+    def _save_and_close(self) -> None:
+        self._stop_mic_tester()
+        self._collect_and_save()
+        self.accept()
+
+    def reject(self) -> None:
+        self._stop_mic_tester()
+        super().reject()
+
+    def closeEvent(self, event) -> None:
+        self._stop_mic_tester()
+        super().closeEvent(event)
+
+    def _apply_styles(self) -> None:
+        p = self._pal
+        f = self._ui_font
+        self._ico.set_color(p["gold"])
+        self._close_btn.set_colors(p)
+        self._title.setStyleSheet(f"color: {p['gold']}; font-family: '{f}'; font-size: 13px; font-weight: bold; background: transparent;")
+        sec_css = (
+            f"color: {p['gold']}; background: transparent; border: none; border-left: 2px solid {p['gold']}; "
+            f"padding: 0 0 0 7px; font-family: '{f}'; font-size: 12px; font-weight: 500;"
+        )
+        for s in self._sec_labels:
+            s.setStyleSheet(sec_css)
+        self._div.setStyleSheet(f"background: {p['divider']};")
+        for iw in self._row_icons:
+            iw.set_color(p["gold"])
+        for l in self._labels:
+            l.setStyleSheet(f"color: {p['ink']}; font-family: '{f}'; font-size: 12px; background: transparent;")
+        for vl in self._val_labels:
+            vl.setStyleSheet(f"color: {p['ink_soft']}; font-family: '{f}'; font-size: 11px; background: transparent;")
+        for sl in self._ink_sliders:
+            sl.apply_style(p, self._dn)
+        self.mic_meter.apply_style(p, self._dn)
+        edit_css = (
+            f"QLineEdit {{ background: {p['surface']}; color: {p['ink']}; border: 1px solid {p['line_soft']}; "
+            f"border-radius: 6px; padding: 0 8px; font-family: '{f}'; font-size: 12px; }}"
+            f"QLineEdit:focus {{ border-color: {p['line_active']}; }}"
+            f"QLineEdit:read-only {{ color: {p['ink_muted']}; background: {p['surface_alt']}; }}"
+        )
+        for w in (self.key_edit, self.url_edit, self.model_edit):
+            w.setStyleSheet(edit_css)
+        btn_sub = (
+            f"QPushButton {{ background: {p['surface']}; color: {p['ink']}; border: 1px solid {p['line_soft']}; "
+            f"border-radius: 6px; font-family: '{f}'; font-size: 12px; }}"
+            f"QPushButton:hover {{ border-color: {p['line_active']}; color: {p['gold']}; background: {p['surface_hover']}; }}"
+        )
+        btn_pri = (
+            f"QPushButton {{ background: {p['surface']}; color: {p['gold']}; border: 1px solid {p['line_active']}; "
+            f"border-radius: 6px; font-family: '{f}'; font-size: 12px; font-weight: 500; }}"
+            f"QPushButton:hover {{ background: {p['surface_hover']}; }}"
+        )
+        self.eye_btn.setStyleSheet(btn_sub)
+        self.mic_test_btn.setStyleSheet(btn_sub)
+        self.calib_btn.setStyleSheet(btn_sub)
+        self.test_btn.setStyleSheet(btn_sub)
+        self.save_btn.setStyleSheet(btn_pri)
+        self.status_lbl.setStyleSheet(
+            f"color: {p['ink_soft']}; background: {p['surface']}; border: 1px solid {p['divider']}; "
+            f"border-radius: 7px; font-family: '{f}'; font-size: 11px;"
+        )
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        r = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
+        path = QPainterPath()
+        path.addRoundedRect(r, 10.0, 10.0)
+
+        if self._bg_pix is None:
+            asset = ASSETS_DIR / f"hub_bg_{self._dn}.png"
+            if asset.is_file():
+                raw = QPixmap(str(asset))
+                if not raw.isNull():
+                    self._bg_pix = raw
+
+        painter.save()
+        painter.setClipPath(path)
+        if self._bg_pix is not None:
+            # 裁剪云纹底图与弹窗等比贴合，100% 统一国潮素玄视觉
+            src_h = min(self._bg_pix.height(), int(self._bg_pix.width() * (self.height() / max(1.0, float(self.width())))))
+            painter.drawPixmap(r, self._bg_pix, QRectF(0, 0, self._bg_pix.width(), src_h))
+        else:
+            painter.fillPath(path, QColor(self._pal["paper"]))
+        painter.restore()
+
+        bd = QColor(self._pal["gold"])
+        bd.setAlpha(155)
+        painter.setPen(QPen(bd, 1.0))
+        painter.drawPath(path)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, event):
+        if self._drag_pos is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+
+    def mouseReleaseEvent(self, event):
+        self._drag_pos = None
+
+
 class RimeHubWindow(QWidget):
     deploy_finished = Signal(bool, str)
 
     def __init__(self):
         super().__init__()
         self.state = load_state()
-        self.ui_font = "Microsoft YaHei UI"
+        self.ui_font = str(self.state.get("font_face", "LXGW WenKai"))
         self.dn = resolve_day_night(self.state)
         self._drag_pos = None
 
-        # 背景底图缓存（像素级复用 AGY sketch_ui.paint_sketch_card，滚动/悬停 0 重绘开销）
+        # 开机自启默认开启：首次启动自动写入当前用户 Run 注册表项
+        if bool(self.state.get("autostart", True)) and not get_autostart_enabled():
+            set_autostart_enabled(True)
+
+        # 背景底图缓存（直接加载预烘焙 2x HiDPI 素玄底图，零 numpy 依赖、低内存）
         self._bg_cache_key: Optional[Tuple[int, int, str, float]] = None
         self._bg_cache_pix: Optional[QPixmap] = None
 
@@ -769,11 +1570,25 @@ class RimeHubWindow(QWidget):
         self._build_ui()
         self.apply_theme_styles()
 
-    def _get_agy_mtime(self) -> int:
-        try:
-            return AGY_CFG.stat().st_mtime_ns
-        except Exception:
-            return 0
+        self._udp = QUdpSocket(self)
+        self._udp.bind(QHostAddress.SpecialAddress.LocalHost, HUB_UDP_PORT, QUdpSocket.BindFlag.ShareAddress)
+        self._udp.readyRead.connect(self._on_hub_udp)
+
+    def _on_hub_udp(self) -> None:
+        while self._udp.hasPendingDatagrams():
+            data, _, _ = self._udp.readDatagram(128)
+            msg = bytes(data).decode("utf-8", errors="ignore").strip()
+            if msg == "toggle":
+                if self.isVisible():
+                    self.close()
+                else:
+                    self.showNormal()
+                    self.raise_()
+                    self.activateWindow()
+            elif msg == "show":
+                self.showNormal()
+                self.raise_()
+                self.activateWindow()
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -824,7 +1639,7 @@ class RimeHubWindow(QWidget):
 
         self._add_segmented_row(
             bl, "moon", "主题模式", "appearance_mode",
-            [("follow", "跟随启动台"), ("day", "素"), ("night", "玄")],
+            [("follow", "跟随系统"), ("day", "素"), ("night", "玄")],
             lambda v: self._set_state("appearance_mode", v, immediate=True),
         )
         self._add_segmented_row(
@@ -901,9 +1716,62 @@ class RimeHubWindow(QWidget):
         self._toggles.append(self.emoji_toggle)
         bl.addWidget(self.emoji_toggle)
 
-        # ── 分区三：中枢设置与小狼毫工具 ──
+        # ── 分区三：软键盘与语音 ──
+        self._add_divider(bl)
+        self._add_section_header(bl, "软键盘与语音")
+
+        self._add_segmented_row(
+            bl, "soft_keyboard", "键盘轴体", "kb_switch",
+            [("brown", "茶轴"), ("blue", "青轴"), ("red", "红轴"), ("game", "游戏打击"), ("silent", "静音")],
+            lambda v: self._set_kb_state("kb_switch", v),
+        )
+        self._add_segmented_row(
+            bl, "sliders", "划过音效", "kb_hover_snd",
+            [("silk", "丝滑轻拂"), ("tick", "清脆拨动"), ("off", "关闭")],
+            lambda v: self._set_kb_state("kb_hover_snd", v),
+        )
+        self._add_segmented_row(
+            bl, "palette", "打击特效", "kb_fx",
+            [("off", "关闭"), ("gold_spark", "流金火花"), ("ink_ripple", "墨韵波纹")],
+            lambda v: self._set_kb_state("kb_fx", v),
+        )
+        self.kb_scale_sl, self.kb_scale_val = self._add_slider_row(
+            bl, "size", "键盘大小", 50, 150, int(self.state.get("kb_scale_pct", 100)), "%",
+            lambda v: self._set_kb_state("kb_scale_pct", int(v)),
+            step_size=5, show_ticks=True,
+        )
+        self.voice_dd = self._add_dropdown_row(
+            bl, "voice_mic", "语音接口",
+            [
+                ("moss", "MOSS 模思语音"),
+                ("siliconflow", "硅基流动 SenseVoice"),
+                ("groq", "Groq Whisper"),
+                ("openai", "OpenAI Whisper"),
+                ("dashscope", "阿里云通义 ASR"),
+                ("custom", "自定义兼容端口"),
+            ],
+            self.state.get("voice_provider", "moss"),
+            lambda v: self._set_kb_state("voice_provider", v),
+        )
+        self._add_segmented_row(
+            bl, "voice_wave", "识别模式", "voice_mode",
+            [("free", "自由输入"), ("click", "点击输入")],
+            lambda v: self._set_kb_state("voice_mode", v),
+        )
+        self.voice_cfg_btn = AgyActionButton("settings", "语音参数自定义", self._open_voice_settings)
+        self._action_btns.append(self.voice_cfg_btn)
+        bl.addWidget(self.voice_cfg_btn)
+
+        # ── 分区四：中枢设置与小狼毫工具 ──
         self._add_divider(bl)
         self._add_section_header(bl, "中枢设置与小狼毫工具")
+
+        self.autostart_toggle = AgyToggleRow(
+            "power", "开机自动启动", bool(self.state.get("autostart", True)),
+            self._on_autostart_toggle,
+        )
+        self._toggles.append(self.autostart_toggle)
+        bl.addWidget(self.autostart_toggle)
 
         self.topmost_toggle = AgyToggleRow(
             "pin", "窗口始终置顶", bool(self.state.get("always_on_top", False)),
@@ -955,11 +1823,11 @@ class RimeHubWindow(QWidget):
         row.addWidget(tl)
         row.addStretch()
         btns: List[QPushButton] = []
-        min_w = 58 if len(options) == 3 else 74
+        min_w = 42 if len(options) >= 5 else (52 if len(options) == 4 else (58 if len(options) == 3 else 74))
         for val, text in options:
             b = QPushButton(text)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.setFixedHeight(28)
+            b.setFixedHeight(26)
             b.setMinimumWidth(min_w)
             b.setProperty("seg_val", val)
             b.clicked.connect(lambda checked=False, v=val, k=state_key, cb=callback: (cb(v), self._refresh_segment_group(k)))
@@ -988,13 +1856,16 @@ class RimeHubWindow(QWidget):
         self._dropdowns.append(dd)
         return dd
 
-    def _add_slider_row(self, parent_layout, ico_name, title, lo, hi, current, suffix, callback):
+    def _add_slider_row(
+        self, parent_layout, ico_name, title, lo, hi, current, suffix, callback,
+        step_size: int = 1, show_ticks: bool = False,
+    ):
         row = QHBoxLayout()
         row.setSpacing(6)
         iw = SvgIconWidget(ico_name, 14)
         tl = QLabel(title)
         tl.setFixedWidth(64)
-        sl = QSlider(Qt.Orientation.Horizontal)
+        sl = InkBrushSlider(step_size=step_size, show_ticks=show_ticks)
         sl.setRange(lo, hi)
         sl.setValue(int(current))
         vl = QLabel(f"{current}{suffix}")
@@ -1011,6 +1882,18 @@ class RimeHubWindow(QWidget):
         self._val_labels.append(vl)
         self._sliders.append(sl)
         return sl, vl
+
+    def _on_autostart_toggle(self, val: bool) -> None:
+        self.state["autostart"] = bool(val)
+        save_state(self.state)
+        set_autostart_enabled(bool(val))
+        self.foot_lbl.setText("已开启开机自动启动" if val else "已关闭开机自动启动")
+
+    def _open_voice_settings(self) -> None:
+        provider = str(self.state.get("voice_provider", "moss"))
+        dlg = VoiceSettingsDialog(self, provider, self.dn, PALETTES[self.dn], self.ui_font)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.foot_lbl.setText("已保存语音识别自定义参数，立即生效")
 
     def _on_topmost_toggle(self, val: bool) -> None:
         self.state["always_on_top"] = val
@@ -1034,10 +1917,50 @@ class RimeHubWindow(QWidget):
         self.show()
         self.foot_lbl.setText("已开启窗口始终置顶" if topmost else "已取消窗口置顶")
 
+    def _set_kb_state(self, key: str, val: str) -> None:
+        if self.state.get(key) == val:
+            return
+        self.state[key] = val
+        try:
+            save_state(self.state)
+        except Exception:
+            pass
+        if key == "kb_switch":
+            notify_kb_setting(f"switch:{val}")
+            names = {"brown": "茶轴", "blue": "青轴", "red": "红轴", "game": "游戏打击", "silent": "静音"}
+            self.foot_lbl.setText(f"已切换软键盘轴体 · {names.get(val, val)}")
+        elif key == "kb_hover_snd":
+            notify_kb_setting(f"hover_snd:{val}")
+            names = {"silk": "丝滑轻拂", "tick": "清脆拨动", "off": "关闭"}
+            self.foot_lbl.setText(f"已切换划过音效 · {names.get(val, val)}")
+        elif key == "kb_fx":
+            notify_kb_setting(f"fx:{val}")
+            names = {"off": "关闭", "gold_spark": "流金火花", "ink_ripple": "墨韵波纹"}
+            self.foot_lbl.setText(f"已切换打击特效 · {names.get(val, val)}")
+        elif key == "kb_scale_pct":
+            notify_kb_setting(f"scale:{val}")
+            self.foot_lbl.setText(f"已调整软键盘大小 · {val}%")
+        elif key == "voice_provider":
+            names = {
+                "moss": "MOSS 模思语音",
+                "siliconflow": "硅基流动 SenseVoice",
+                "groq": "Groq Whisper",
+                "openai": "OpenAI Whisper",
+                "dashscope": "阿里云通义 ASR",
+                "custom": "自定义兼容端口",
+            }
+            self.foot_lbl.setText(f"已切换语音接口 · {names.get(val, val)}")
+        elif key == "voice_mode":
+            names = {"free": "自由输入", "click": "点击输入"}
+            self.foot_lbl.setText(f"已切换识别模式 · {names.get(val, val)}")
+
     def _set_state(self, key: str, val, immediate: bool = False, from_slider: bool = False) -> None:
         if self.state.get(key) == val:
             return
         self.state[key] = val
+        if key == "font_face":
+            self.ui_font = str(val)
+            self.apply_theme_styles()
         if not from_slider:
             new_dn = resolve_day_night(self.state)
             if new_dn != self.dn:
@@ -1101,9 +2024,9 @@ class RimeHubWindow(QWidget):
     def _poll_system_theme(self) -> None:
         if self.state.get("appearance_mode", "night") != "follow":
             return
-        agy_dn, _ = read_agy_launcher_theme()
-        if agy_dn != self.dn:
-            self.dn = agy_dn
+        sys_dn = read_windows_system_theme()
+        if sys_dn != self.dn:
+            self.dn = sys_dn
             self.apply_theme_styles()
             notify_bar_theme_sync(self.dn, "follow")
             self._deploy_timer.start(100)
@@ -1120,14 +2043,15 @@ class RimeHubWindow(QWidget):
         p = PALETTES[self.dn]
         f = self.ui_font
         active = self.state.get(state_key)
+        pad_x = 4 if len(btns) >= 5 else (6 if len(btns) == 4 else 10)
         css_on = (
-            f"QPushButton {{ background: {p['surface']}; color: {p['gold']}; border: 1.5px solid {p['gold']}; "
-            f"border-radius: 7px; padding: 0 10px; font-family: '{f}'; font-size: 12px; font-weight: bold; }}"
+            f"QPushButton {{ background: {p['surface']}; color: {p['gold']}; border: 1px solid {p['line_active']}; "
+            f"border-radius: 6px; padding: 0 {pad_x}px; font-family: '{f}'; font-size: 12px; font-weight: 500; }}"
         )
         css_off = (
-            f"QPushButton {{ background: {p['surface_alt']}; color: {p['ink_soft']}; border: 1px solid {p['divider']}; "
-            f"border-radius: 7px; padding: 0 10px; font-family: '{f}'; font-size: 12px; }}"
-            f"QPushButton:hover {{ border-color: {p['gold']}; color: {p['ink']}; }}"
+            f"QPushButton {{ background: {p['surface_alt']}; color: {p['ink_soft']}; border: 1px solid {p['line_soft']}; "
+            f"border-radius: 6px; padding: 0 {pad_x}px; font-family: '{f}'; font-size: 12px; }}"
+            f"QPushButton:hover {{ border-color: {p['line_active']}; color: {p['ink']}; }}"
         )
         for b in btns:
             b.setStyleSheet(css_on if b.property("seg_val") == active else css_off)
@@ -1141,22 +2065,26 @@ class RimeHubWindow(QWidget):
         key = (self.width(), self.height(), self.dn, dpr)
         if self._bg_cache_key == key and self._bg_cache_pix is not None:
             return self._bg_cache_pix
+        asset = ASSETS_DIR / f"hub_bg_{self.dn}.png"
+        if asset.is_file():
+            raw = QPixmap(str(asset))
+            if not raw.isNull():
+                raw.setDevicePixelRatio(2.0)
+                self._bg_cache_key = key
+                self._bg_cache_pix = raw
+                return raw
         pix = QPixmap(int(round(self.width() * dpr)), int(round(self.height() * dpr)))
         pix.setDevicePixelRatio(dpr)
         pix.fill(Qt.GlobalColor.transparent)
         p = QPainter(pix)
-        sketch_ui.set_current_style("xuanjin")
-        sketch_ui.set_current_cloud_style("guochao")
-        sketch_ui.set_current_theme(self.dn)
-        sketch_ui.set_current_opacity(100)
-        sketch_ui.paint_sketch_card(
-            p,
-            self.width(),
-            self.height(),
-            seed=47,
-            radius=10.0,
-            acrylic_active=False,
-        )
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(1, 1, self.width() - 2, self.height() - 2), 10.0, 10.0)
+        p.fillPath(path, QColor(PALETTES[self.dn]["paper"]))
+        bd = QColor(PALETTES[self.dn]["gold"])
+        bd.setAlpha(145)
+        p.setPen(QPen(bd, 1.0))
+        p.drawPath(path)
         p.end()
         self._bg_cache_key = key
         self._bg_cache_pix = pix
@@ -1171,7 +2099,7 @@ class RimeHubWindow(QWidget):
         self.title_lbl.setStyleSheet(f"color: {p['gold']}; font-family: '{f}'; font-size: 14px; font-weight: bold; background: transparent;")
         self._update_status_pill()
         self.status_pill.setStyleSheet(
-            f"color: {p['ink_soft']}; background: {p['surface']}; border: 1px solid {p['divider']}; "
+            f"color: {p['ink_soft']}; background: transparent; border: 1px solid {p['line_soft']}; "
             f"border-radius: 9px; padding: 0 8px; font-family: '{f}'; font-size: 10px;"
         )
 
@@ -1189,8 +2117,8 @@ class RimeHubWindow(QWidget):
         )
 
         sec_css = (
-            f"color: {p['gold']}; background: {p['surface']}; border: 1px solid {p['divider']}; "
-            f"border-radius: 6px; padding: 2px 8px; font-family: '{f}'; font-size: 11px; font-weight: bold;"
+            f"color: {p['gold']}; background: transparent; border: none; border-left: 2px solid {p['gold']}; "
+            f"padding: 0 0 0 7px; font-family: '{f}'; font-size: 12px; font-weight: 500;"
         )
         for slbl in self._sec_labels:
             slbl.setStyleSheet(sec_css)
@@ -1208,13 +2136,8 @@ class RimeHubWindow(QWidget):
         for dd in self._dropdowns:
             dd.apply_style(p, f)
 
-        sl_css = (
-            f"QSlider::groove:horizontal {{ height: 2px; background: {p['divider']}; border-radius: 1px; }}"
-            f"QSlider::sub-page:horizontal {{ background: {p['gold']}; border-radius: 1px; }}"
-            f"QSlider::handle:horizontal {{ background: {p['paper']}; border: 2px solid {p['gold']}; width: 11px; height: 11px; margin: -5px 0; border-radius: 6px; }}"
-        )
         for sl in self._sliders:
-            sl.setStyleSheet(sl_css)
+            sl.apply_style(p, self.dn)
 
         for t in self._toggles:
             t.apply_style(p, f)
@@ -1251,6 +2174,19 @@ def main() -> None:
         build_rime_configs(st)
         run_weasel_deploy_sync()
         sys.exit(0)
+
+    if "--self-test" not in sys.argv:
+        mutex_name = "Global\\RimeXuanjinHubMutex_v1"
+        _mutex = ctypes.windll.kernel32.CreateMutexW(None, False, mutex_name)
+        if ctypes.windll.kernel32.GetLastError() == 183:
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                cmd = b"toggle" if "--toggle" in sys.argv else b"show"
+                s.sendto(cmd, ("127.0.0.1", HUB_UDP_PORT))
+                s.close()
+            except Exception:
+                pass
+            sys.exit(0)
 
     app = QApplication(sys.argv)
     win = RimeHubWindow()

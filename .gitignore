@@ -1,9 +1,10 @@
-__pycache__/
+﻿__pycache__/
 *.py[cod]
-.venv/
-venv/
-hub_state.json
-_verify_*.png
 *.log
+voice_secrets.json
+hub_state.json
+bar_state.json
+_verify_*.png
+.vscode/
+.idea/
 .DS_Store
-Thumbs.db

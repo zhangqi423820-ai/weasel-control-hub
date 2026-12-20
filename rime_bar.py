@@ -22,6 +22,7 @@ import subprocess
 import sys
 import time
 import wave
+import winreg
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
@@ -39,6 +40,7 @@ from PySide6.QtCore import (
     Qt,
     QTimer,
     QVariantAnimation,
+    Signal,
 )
 from PySide6.QtGui import (
     QAction,
@@ -64,20 +66,19 @@ from PySide6.QtWidgets import (
 )
 
 from rime_icons import draw_rime_svg
+from rime_voice import VoiceDictationController
 
-RIME_DIR = Path(r"D:\ai\AGY\projects\Rime输入法DIY")
+RIME_DIR = Path(__file__).resolve().parent
 HUB_CFG = RIME_DIR / "hub_state.json"
 BAR_CFG = RIME_DIR / "bar_state.json"
-AGY_DIR = Path(r"D:\ai\AGY\tools\AGYLauncher")
-AGY_CFG = AGY_DIR / "launcher_config.json"
-BG_NIGHT_PATH = AGY_DIR / "玄配图.jpg"
-BG_DAY_PATH = AGY_DIR / "素配图.jpg"
 HUB_VBS = RIME_DIR / "启动小狼毫中枢.vbs"
+HUB_SCRIPT = RIME_DIR / "rime_hub.py"
 KB_SIGNAL_FILE = RIME_DIR / ".open_kb_signal"
 KB_WEB_SCRIPT = RIME_DIR / "rime_kb_web.py"
 PYTHONW_EXE = Path(sys.executable).with_name("pythonw.exe")
 BAR_SYNC_PORT = 47891
 KB_UDP_PORT = 47892
+HUB_UDP_PORT = 47893
 
 # 加载预烘焙的 2x HiDPI 顶部灵动岛同源云纹丝缎贴图（零 numpy 依赖，常驻仅 ~30MB 内存）
 ASSETS_DIR = RIME_DIR / "assets"
@@ -127,26 +128,48 @@ def _is_kb_web_running() -> bool:
         pass
     return False
 
+
+def _send_hub_udp(msg: str) -> None:
+    try:
+        import socket
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setblocking(False)
+        s.sendto(msg.encode("utf-8"), ("127.0.0.1", HUB_UDP_PORT))
+        s.close()
+    except Exception:
+        pass
+
+
+def _is_hub_running() -> bool:
+    try:
+        h = ctypes.windll.kernel32.OpenMutexW(0x00100000, False, "Global\\RimeXuanjinHubMutex_v1")
+        if h:
+            ctypes.windll.kernel32.CloseHandle(h)
+            return True
+    except Exception:
+        pass
+    return False
+
 # ── 与 AGY 启动台 100% 一致的贴边几何与手感常量 ──────────────────────────────
 EDGE_SNAP_THRESHOLD = 28
 DETACH_PULL_THRESHOLD = 34
-SIDE_TAB_W = 36
-SIDE_TAB_H = 65
-SIDE_CORNER_R = 13.0
-SIDE_EAR_R = 10.0
-SIDE_PAD = 16
-SIDE_V_PAD = 16
+SIDE_TAB_W = 28
+SIDE_TAB_H = 52
+SIDE_CORNER_R = 11.0
+SIDE_EAR_R = 8.0
+SIDE_PAD = 14
+SIDE_V_PAD = 14
 
-TOP_TAB_W = 68
-TOP_TAB_H = 30
-TOP_CORNER_R = 12.0
-TOP_EAR_R = 9.0
-TOP_H_PAD = 14
-TOP_V_PAD = 14
+TOP_TAB_W = 54
+TOP_TAB_H = 24
+TOP_CORNER_R = 10.0
+TOP_EAR_R = 7.0
+TOP_H_PAD = 12
+TOP_V_PAD = 12
 
-BAR_BODY_W = 204
-BAR_BODY_H = 36
-BAR_RADIUS = 10.0
+BAR_BODY_W = 208
+BAR_BODY_H = 30
+BAR_RADIUS = 8.5
 BAR_SHADOW_PAD = 6
 
 # ── 纯内存合成极轻清脆机械轴音（雨滴/麻将音，零磁盘读写，~1.3KB） ───────────────
@@ -330,6 +353,68 @@ def handle_no_activate_native(event_type, message) -> Tuple[bool, int]:
     return False, 0
 
 
+# ── 静默隐藏微软原生语音听写悬浮白框（TextInputHost.exe） ───────────────────
+_WS_EX_LAYERED = 0x00080000
+_WS_EX_TRANSPARENT = 0x00000020
+_LWA_ALPHA = 0x00000002
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_kernel32 = ctypes.windll.kernel32
+_psapi = ctypes.windll.psapi
+
+
+def _get_proc_exe_name(pid: int) -> str:
+    h = _kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(260)
+        sz = wintypes.DWORD(260)
+        if _kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
+            return Path(buf.value).name.lower()
+    except Exception:
+        pass
+    finally:
+        _kernel32.CloseHandle(h)
+    return ""
+
+
+def suppress_ms_dictation_popup() -> int:
+    """将微软原生 Win+H 弹出的白色语音听写浮窗设为完全透明且鼠标穿透，保持后台静默识别。"""
+    hidden_count = 0
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _cb(hwnd, lparam):
+        nonlocal hidden_count
+        try:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            exe = _get_proc_exe_name(pid.value)
+            if exe not in ("textinputhost.exe", "windowsinternal.composableshell.experiences.textinput.inputapp.exe"):
+                return True
+            rect = wintypes.RECT()
+            if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                return True
+            w = rect.right - rect.left
+            h = rect.bottom - rect.top
+            # 微软语音听写小条通常在 140~520 x 40~220 范围内
+            if 120 <= w <= 560 and 36 <= h <= 260:
+                ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+                user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex | _WS_EX_LAYERED | _WS_EX_TRANSPARENT)
+                user32.SetLayeredWindowAttributes(hwnd, 0, 0, _LWA_ALPHA)
+                hidden_count += 1
+        except Exception:
+            pass
+        return True
+
+    try:
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    except Exception:
+        pass
+    return hidden_count
+
+
 # ── 与 AGY 启动台 100% 一致的凹耳灵动岛几何路径 ───────────────────────────────
 def build_side_island_paths(
     rect: QRectF,
@@ -493,6 +578,18 @@ THEME_TOKENS = {
 }
 
 
+def read_windows_system_theme() -> str:
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        ) as k:
+            val, _ = winreg.QueryValueEx(k, "AppsUseLightTheme")
+            return "day" if int(val) == 1 else "night"
+    except Exception:
+        return "night"
+
+
 def read_hub_theme_and_mode() -> Tuple[str, str]:
     mode = "night"
     try:
@@ -504,13 +601,7 @@ def read_hub_theme_and_mode() -> Tuple[str, str]:
     except Exception:
         pass
     if mode == "follow":
-        try:
-            if AGY_CFG.exists():
-                ad = json.loads(AGY_CFG.read_text(encoding="utf-8"))
-                t = (ad.get("settings") or {}).get("theme", "night")
-                return ("day" if t == "day" else "night"), "follow"
-        except Exception:
-            pass
+        return read_windows_system_theme(), "follow"
     return "night", mode
 
 
@@ -1142,21 +1233,32 @@ class _SvgMiniWidget(QWidget):
 
 
 class _SvgActionBtn(QWidget):
+    """支持全区域按住拖动防误触（移动 >= 6px 或按住 >= 260ms 自动切拖动）与同色流金激活态。"""
+
     def __init__(
         self,
         svg_name: str,
         tooltip: str,
         on_click: Optional[Callable[[], None]] = None,
         parent: Optional[QWidget] = None,
-        icon_size: int = 17,
+        icon_size: int = 15,
+        bar_owner: Optional["XuanjinFloatingBar"] = None,
     ) -> None:
         super().__init__(parent)
         self._svg_name = svg_name
         self._on_click = on_click
         self._icon_size = icon_size
+        self._bar = bar_owner
         self._dn = "night"
         self._hovered = False
         self._pressed = False
+        self._active = False
+        self._press_global: Optional[QPoint] = None
+        self._dragging_bar = False
+        self._hold_timer = QTimer(self)
+        self._hold_timer.setSingleShot(True)
+        self._hold_timer.setInterval(260)
+        self._hold_timer.timeout.connect(self._on_hold_drag_start)
         self.setToolTip(tooltip)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
@@ -1167,9 +1269,22 @@ class _SvgActionBtn(QWidget):
             self._svg_name = svg_name
             self.update()
 
+    def set_active(self, active: bool) -> None:
+        if self._active != active:
+            self._active = active
+            self.update()
+
     def set_theme(self, dn: str) -> None:
         self._dn = dn
         self.update()
+
+    def _on_hold_drag_start(self) -> None:
+        if self._pressed and not self._dragging_bar and self._bar is not None:
+            self._dragging_bar = True
+            self._pressed = False
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            self._bar.enter_drag_from_child()
+            self.update()
 
     def enterEvent(self, event) -> None:
         self._hovered = True
@@ -1178,47 +1293,258 @@ class _SvgActionBtn(QWidget):
 
     def leaveEvent(self, event) -> None:
         self._hovered = False
-        self._pressed = False
+        if not self._dragging_bar:
+            self._pressed = False
         self.update()
         super().leaveEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
+            gpos = event.globalPosition().toPoint()
             self._pressed = True
+            self._dragging_bar = False
+            self._press_global = gpos
+            if self._bar is not None:
+                self._bar.begin_drag_from_child(gpos)
+                self._hold_timer.start()
             self.update()
+            event.accept()
+        elif event.button() == Qt.MouseButton.RightButton and self._bar is not None:
+            self._bar._show_context_menu(event.globalPosition().toPoint())
+            event.accept()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if (event.buttons() & Qt.MouseButton.LeftButton) and self._press_global is not None and self._bar is not None:
+            cur = event.globalPosition().toPoint()
+            if not self._dragging_bar and (cur - self._press_global).manhattanLength() >= 6:
+                self._hold_timer.stop()
+                self._dragging_bar = True
+                self._pressed = False
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                self._bar.enter_drag_from_child()
+                self.update()
+            if self._dragging_bar:
+                self._bar.update_drag_from_child(cur)
             event.accept()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
-            was = self._pressed
+            self._hold_timer.stop()
+            was_pressed = self._pressed
+            was_drag = self._dragging_bar
             self._pressed = False
+            self._dragging_bar = False
+            self._press_global = None
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
             self.update()
-            if was and self.rect().contains(event.position().toPoint()) and self._on_click:
+            if was_drag and self._bar is not None:
+                self._bar.end_drag_from_child()
+            elif was_pressed and self.rect().contains(event.position().toPoint()) and self._on_click:
+                if self._bar is not None:
+                    self._bar.cancel_drag_from_child()
                 self._on_click()
+            elif self._bar is not None:
+                self._bar.cancel_drag_from_child()
             event.accept()
 
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         tk = THEME_TOKENS[self._dn]
-        if self._pressed:
+        rect = QRectF(1.0, 1.5, self.width() - 2.0, self.height() - 3.0)
+        if self._active:
+            p.setPen(QPen(QColor(tk["border_hi"] if self._dn == "night" else tk["border"]), 1.0))
+            p.setBrush(QColor(*tk["press_pill"]))
+            p.drawRoundedRect(rect, 6.5, 6.5)
+        elif self._pressed:
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(*tk["press_pill"]))
-            p.drawRoundedRect(QRectF(1.0, 2.0, self.width() - 2.0, self.height() - 4.0), 8.0, 8.0)
+            p.drawRoundedRect(rect, 6.5, 6.5)
         elif self._hovered:
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(*tk["hover_pill"]))
-            p.drawRoundedRect(QRectF(1.0, 2.0, self.width() - 2.0, self.height() - 4.0), 8.0, 8.0)
+            p.drawRoundedRect(rect, 6.5, 6.5)
 
-        col = tk["icon_hover"] if (self._hovered or self._pressed) else tk["icon"]
+        if self._active:
+            col = tk["icon_hover"] if self._dn == "night" else tk["accent"]
+        else:
+            col = tk["icon_hover"] if (self._hovered or self._pressed) else tk["icon"]
         s = float(self._icon_size)
         x = (self.width() - s) / 2.0
-        y = (self.height() - s) / 2.0 + (0.6 if self._pressed else 0.0)
+        y = (self.height() - s) / 2.0 + (0.5 if self._pressed else 0.0)
         draw_rime_svg(p, self._svg_name, QRectF(x, y, s, s), col)
+
+
+class _GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hwndActive", wintypes.HWND),
+        ("hwndFocus", wintypes.HWND),
+        ("hwndCapture", wintypes.HWND),
+        ("hwndMenuOwner", wintypes.HWND),
+        ("hwndMoveSize", wintypes.HWND),
+        ("hwndCaret", wintypes.HWND),
+        ("rcCaret", wintypes.RECT),
+    ]
+
+
+def _get_caret_or_cursor_pos() -> QPoint:
+    """优先获取前台窗口真实文本光标屏幕坐标；自绘光标软件取不到时回退至鼠标指针附近。"""
+    try:
+        user32 = ctypes.windll.user32
+        fg = user32.GetForegroundWindow()
+        if fg:
+            tid = user32.GetWindowThreadProcessId(fg, None)
+            info = _GUITHREADINFO()
+            info.cbSize = ctypes.sizeof(_GUITHREADINFO)
+            if tid and user32.GetGUIThreadInfo(tid, ctypes.byref(info)):
+                if info.hwndCaret:
+                    pt = wintypes.POINT(info.rcCaret.left, info.rcCaret.bottom)
+                    if user32.ClientToScreen(info.hwndCaret, ctypes.byref(pt)):
+                        if pt.x > 0 or pt.y > 0:
+                            return QPoint(int(pt.x), int(pt.y) + 8)
+    except Exception:
+        pass
+    cur = QCursor.pos()
+    return QPoint(cur.x() + 14, cur.y() + 18)
+
+
+class VoiceCaretHud(QWidget):
+    """素玄光标跟随迷你动态声纹浮标（鼠标完全穿透、绝不抢焦点、隐藏态零定时器开销）."""
+
+    def __init__(self, dn: str = "night") -> None:
+        super().__init__(None)
+        self._dn = dn
+        self._phase = "idle"
+        self._text = ""
+        self._target_lvl = 0.0
+        self._bars = [0.18, 0.25, 0.32, 0.25, 0.18]
+        self._tick = 0
+
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+            | Qt.WindowType.WindowTransparentForInput
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setFixedSize(142, 28)
+
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(45)
+        self._anim_timer.timeout.connect(self._step_wave)
+
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.setInterval(1200)
+        self._hide_timer.timeout.connect(self._auto_hide)
+
+    def set_theme(self, dn: str) -> None:
+        self._dn = dn
+        if self.isVisible():
+            self.update()
+
+    def set_level(self, lvl: float) -> None:
+        self._target_lvl = max(0.0, min(1.0, float(lvl)))
+
+    def _reposition(self) -> None:
+        pt = _get_caret_or_cursor_pos()
+        scr = QApplication.screenAt(pt) or QApplication.primaryScreen()
+        nx, ny = pt.x(), pt.y()
+        if scr:
+            av = scr.availableGeometry()
+            nx = max(av.left() + 8, min(nx, av.right() - self.width() - 8))
+            ny = max(av.top() + 8, min(ny, av.bottom() - self.height() - 8))
+        self.move(nx, ny)
+
+    def set_phase(self, phase: str, text: str = "") -> None:
+        self._phase = phase
+        self._text = text
+        self._hide_timer.stop()
+        if phase == "idle":
+            self._anim_timer.stop()
+            self.hide()
+            return
+        if not self.isVisible():
+            self._reposition()
+            self.show()
+            apply_no_activate_style(self)
+        if phase in ("listening", "speaking", "recognizing"):
+            if not self._anim_timer.isActive():
+                self._anim_timer.start()
+        else:
+            self._anim_timer.stop()
+            self._hide_timer.start()
+        self.update()
+
+    def _auto_hide(self) -> None:
+        if self._phase in ("committed", "error", "idle"):
+            self._anim_timer.stop()
+            self.hide()
+
+    def _step_wave(self) -> None:
+        self._tick += 1
+        if self._phase == "recognizing":
+            for i in range(5):
+                v = 0.25 + 0.55 * (0.5 + 0.5 * math.sin(self._tick * 0.38 - i * 0.7))
+                self._bars[i] = self._bars[i] * 0.5 + v * 0.5
+        else:
+            base = 0.16 + self._target_lvl * 0.84
+            weights = (0.58, 0.86, 1.0, 0.84, 0.56)
+            for i, w in enumerate(weights):
+                ripple = 0.12 * math.sin(self._tick * 0.45 + i * 1.15)
+                target = max(0.14, min(1.0, base * w + ripple * (0.35 + self._target_lvl)))
+                self._bars[i] = self._bars[i] * 0.48 + target * 0.52
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        tk = THEME_TOKENS[self._dn]
+        r = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
+        path = QPainterPath()
+        path.addRoundedRect(r, 8.5, 8.5)
+
+        bg = QColor(tk["bg_top"])
+        bg.setAlpha(238 if self._dn == "night" else 244)
+        p.fillPath(path, bg)
+
+        bd = QColor(tk["border_hi"] if self._phase in ("speaking", "recognizing") else tk["border"])
+        bd.setAlpha(185 if self._phase in ("speaking", "recognizing") else 135)
+        p.setPen(QPen(bd, 0.95))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(path)
+
+        # 左侧 5 根实时跳动流金声纹竖条
+        bar_c = QColor(tk["accent"])
+        bar_c.setAlpha(235 if self._phase in ("speaking", "recognizing") else 165)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bar_c)
+        cy = self.height() * 0.5
+        for i, h_norm in enumerate(self._bars):
+            bh = max(3.0, 13.0 * h_norm)
+            bx = 11.0 + i * 4.2
+            p.drawRoundedRect(QRectF(bx, cy - bh * 0.5, 2.0, bh), 1.0, 1.0)
+
+        # 右侧精炼状态字
+        txt_c = QColor(tk["key_fg"] if self._phase != "error" else tk["seal"])
+        p.setPen(txt_c)
+        f = QFont("LXGW WenKai", 9)
+        p.setFont(f)
+        p.drawText(QRectF(36.0, 0.0, self.width() - 44.0, self.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self._text or "聆听中")
 
 
 # ── 素玄桌面悬浮状态栏 ───────────────────────────────────────────────────────
 class XuanjinFloatingBar(QWidget):
+    voice_state_sig = Signal(bool)
+    voice_level_sig = Signal(float)
+    voice_phase_sig = Signal(str, str)
+
     def __init__(self) -> None:
         super().__init__(None)
         self._st = load_bar_state()
@@ -1272,14 +1598,25 @@ class XuanjinFloatingBar(QWidget):
         self._bar_inner = QWidget(self)
         self._bar_inner.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         lay = QHBoxLayout(self._bar_inner)
-        lay.setContentsMargins(7, 3, 7, 3)
-        lay.setSpacing(3)
+        lay.setContentsMargins(6, 2, 6, 2)
+        lay.setSpacing(2)
 
-        self._logo_handle = _SvgMiniWidget("wolf_brush", 19, self._bar_inner)
-        self._logo_handle.setToolTip("按住拖动（拖至上/左/右边缘自动贴边）")
+        self._voice_active: bool = False
+        self._voice_hud = VoiceCaretHud(self._dn)
+        self.voice_state_sig.connect(self._apply_voice_ui_state, Qt.ConnectionType.QueuedConnection)
+        self.voice_level_sig.connect(self._voice_hud.set_level, Qt.ConnectionType.QueuedConnection)
+        self.voice_phase_sig.connect(self._voice_hud.set_phase, Qt.ConnectionType.QueuedConnection)
+        self._voice_ctrl = VoiceDictationController(
+            on_state_changed=lambda active: self.voice_state_sig.emit(bool(active)),
+            on_level=lambda lvl: self.voice_level_sig.emit(float(lvl)),
+            on_phase=lambda phase, txt: self.voice_phase_sig.emit(str(phase), str(txt)),
+        )
+
+        self._logo_handle = _SvgMiniWidget("wolf_brush", 16, self._bar_inner)
+        self._logo_handle.setToolTip("按住任意位置拖动（拖至上/左/右边缘自动贴边）")
         self._logo_handle.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._logo_wrap = QWidget(self._bar_inner)
-        self._logo_wrap.setFixedSize(32, 30)
+        self._logo_wrap.setFixedSize(26, 26)
         self._logo_wrap.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         lw = QHBoxLayout(self._logo_wrap)
         lw.setContentsMargins(0, 0, 0, 0)
@@ -1288,32 +1625,46 @@ class XuanjinFloatingBar(QWidget):
 
         self._btn_lang = _SvgActionBtn(
             "lang_zh" if self._st.get("zh_mode", True) else "lang_en",
-            "切换中英文（Shift）",
+            "切换中英文",
             self._toggle_lang,
             self._bar_inner,
-            icon_size=18,
+            icon_size=15,
+            bar_owner=self,
         )
-        self._btn_lang.setFixedSize(36, 30)
+        self._btn_lang.setFixedSize(32, 26)
         lay.addWidget(self._btn_lang)
 
         self._btn_punct = _SvgActionBtn(
             "punct_zh" if self._st.get("zh_punct", True) else "punct_en",
-            "切换中英文标点（Ctrl+.）",
+            "切换中英文标点",
             self._toggle_punct,
             self._bar_inner,
-            icon_size=18,
+            icon_size=15,
+            bar_owner=self,
         )
-        self._btn_punct.setFixedSize(36, 30)
+        self._btn_punct.setFixedSize(32, 26)
         lay.addWidget(self._btn_punct)
+
+        self._btn_voice = _SvgActionBtn(
+            "voice_mic",
+            "语音输入",
+            self._toggle_voice,
+            self._bar_inner,
+            icon_size=15,
+            bar_owner=self,
+        )
+        self._btn_voice.setFixedSize(32, 26)
+        lay.addWidget(self._btn_voice)
 
         self._btn_kb = _SvgActionBtn(
             "soft_keyboard",
-            "打开/隐藏 65% 素玄全键盘",
+            "打开/隐藏 素玄软键盘",
             self.toggle_keyboard,
             self._bar_inner,
-            icon_size=18,
+            icon_size=15,
+            bar_owner=self,
         )
-        self._btn_kb.setFixedSize(36, 30)
+        self._btn_kb.setFixedSize(32, 26)
         lay.addWidget(self._btn_kb)
 
         self._btn_hub = _SvgActionBtn(
@@ -1321,9 +1672,10 @@ class XuanjinFloatingBar(QWidget):
             "打开小狼毫输入法中枢",
             self._open_hub,
             self._bar_inner,
-            icon_size=17,
+            icon_size=14,
+            bar_owner=self,
         )
-        self._btn_hub.setFixedSize(36, 30)
+        self._btn_hub.setFixedSize(32, 26)
         lay.addWidget(self._btn_hub)
 
         self._apply_theme_all()
@@ -1340,18 +1692,28 @@ class XuanjinFloatingBar(QWidget):
         self._watcher.directoryChanged.connect(self._on_watched_dir_changed)
         self._refresh_watched_paths()
 
+        self._sys_theme_timer = QTimer(self)
+        self._sys_theme_timer.setInterval(3000)
+        self._sys_theme_timer.timeout.connect(self._poll_windows_theme)
+        self._sys_theme_timer.start()
+
+    def _poll_windows_theme(self) -> None:
+        if self._appearance_mode != "follow":
+            return
+        sys_dn = read_windows_system_theme()
+        if sys_dn != self._dn:
+            self._dn = sys_dn
+            self._apply_theme_all()
+            hub_py = RIME_DIR / "rime_hub.py"
+            if hub_py.exists():
+                exe = str(PYTHONW_EXE if PYTHONW_EXE.exists() else sys.executable)
+                subprocess.Popen([exe, str(hub_py), "--sync-theme"], cwd=str(RIME_DIR), close_fds=True)
+
     def _refresh_watched_paths(self) -> None:
         if RIME_DIR.exists() and str(RIME_DIR) not in self._watcher.directories():
             self._watcher.addPath(str(RIME_DIR))
         if HUB_CFG.exists() and str(HUB_CFG) not in self._watcher.files():
             self._watcher.addPath(str(HUB_CFG))
-        agy_str = str(AGY_CFG)
-        if self._appearance_mode == "follow":
-            if AGY_CFG.exists() and agy_str not in self._watcher.files():
-                self._watcher.addPath(agy_str)
-        else:
-            if agy_str in self._watcher.files():
-                self._watcher.removePath(agy_str)
 
     def _on_udp_ready(self) -> None:
         while self._udp.hasPendingDatagrams():
@@ -1369,6 +1731,12 @@ class XuanjinFloatingBar(QWidget):
                             self._apply_theme_all()
             elif msg == "open_kb":
                 self.show_keyboard()
+            elif msg == "voice_toggle":
+                self._toggle_voice()
+            elif msg == "voice_stop":
+                self._voice_ctrl.stop()
+            elif msg in ("voice_state:1", "voice_state:0"):
+                self._apply_voice_ui_state(msg.endswith(":1"), broadcast_kb=False)
 
     def _on_watched_file_changed(self, path: str) -> None:
         QTimer.singleShot(40, self._sync_theme_from_disk)
@@ -1399,8 +1767,9 @@ class XuanjinFloatingBar(QWidget):
     def _apply_theme_all(self) -> None:
         tk = THEME_TOKENS[self._dn]
         self._logo_handle.set_color(tk.get("icon_brand", tk["icon"]))
-        for btn in (self._btn_lang, self._btn_punct, self._btn_kb, self._btn_hub):
+        for btn in (self._btn_lang, self._btn_punct, self._btn_voice, self._btn_kb, self._btn_hub):
             btn.set_theme(self._dn)
+        self._voice_hud.set_theme(self._dn)
         _send_kb_udp(f"theme:{self._dn}")
         self.update()
 
@@ -1613,6 +1982,76 @@ class XuanjinFloatingBar(QWidget):
         self._btn_punct.set_svg("punct_zh" if self._st["zh_punct"] else "punct_en")
         save_bar_state(self._st)
 
+    def _apply_voice_ui_state(self, active: bool, broadcast_kb: bool = True) -> None:
+        self._voice_active = bool(active)
+        self._btn_voice.set_svg("voice_wave" if self._voice_active else "voice_mic")
+        self._btn_voice.set_active(self._voice_active)
+        if broadcast_kb:
+            _send_kb_udp("voice_state:1" if self._voice_active else "voice_state:0")
+
+    def _read_voice_cfg(self) -> Tuple[str, str]:
+        provider, mode = "moss", "free"
+        try:
+            if HUB_CFG.exists():
+                d = json.loads(HUB_CFG.read_text(encoding="utf-8"))
+                provider = str(d.get("voice_provider") or "moss")
+                mode = str(d.get("voice_mode") or "free")
+        except Exception:
+            pass
+        return provider, mode
+
+    def _toggle_voice(self) -> None:
+        if self._voice_ctrl.is_active:
+            self._voice_ctrl.stop()
+            return
+        provider, mode = self._read_voice_cfg()
+        ok = self._voice_ctrl.start(provider=provider, mode=mode)
+        if not ok:
+            self._apply_voice_ui_state(False, broadcast_kb=True)
+
+    def begin_drag_from_child(self, gpos: QPoint) -> None:
+        if self._fuse_anim.state() == QVariantAnimation.State.Running:
+            self._fuse_anim.stop()
+            self._pop_scale = 1.0
+            self._fuse_side = None
+        self._press_global = gpos
+        self._drag_origin = gpos - self.frameGeometry().topLeft()
+        self._moved_far = False
+
+    def enter_drag_from_child(self) -> None:
+        self._pressed = True
+        self._moved_far = True
+        self._temp_expanded_side = None
+        self.update()
+
+    def update_drag_from_child(self, gpos: QPoint) -> None:
+        if self._drag_origin is not None:
+            self._temp_expanded_side = None
+            tgt = gpos - self._drag_origin
+            self._move_clamped(tgt.x(), tgt.y())
+
+    def cancel_drag_from_child(self) -> None:
+        self._pressed = False
+        self._moved_far = False
+        self._drag_origin = None
+        self._press_global = None
+
+    def end_drag_from_child(self) -> None:
+        self._pressed = False
+        self._drag_origin = None
+        self._press_global = None
+        self._moved_far = False
+        self.update()
+        side = self._detect_edge_side()
+        if side:
+            self._start_fuse_to_dock(side)
+        else:
+            self._dock_side = None
+            self._st["dock_edge"] = None
+            self._st["x"] = self.x()
+            self._st["y"] = self.y()
+            save_bar_state(self._st)
+
     def _toggle_kb_sound(self) -> None:
         self._st["kb_sound"] = not bool(self._st.get("kb_sound", True))
         save_bar_state(self._st)
@@ -1642,7 +2081,12 @@ class XuanjinFloatingBar(QWidget):
             subprocess.Popen([exe, str(KB_WEB_SCRIPT)], cwd=str(RIME_DIR), close_fds=True)
 
     def _open_hub(self) -> None:
-        if HUB_VBS.exists():
+        if _is_hub_running():
+            _send_hub_udp("toggle")
+        elif HUB_SCRIPT.exists():
+            exe = str(PYTHONW_EXE if PYTHONW_EXE.exists() else sys.executable)
+            subprocess.Popen([exe, str(HUB_SCRIPT)], cwd=str(RIME_DIR), close_fds=True)
+        elif HUB_VBS.exists():
             subprocess.Popen(["wscript.exe", str(HUB_VBS)], close_fds=True)
 
     def nativeEvent(self, eventType, message):
@@ -1767,18 +2211,13 @@ class XuanjinFloatingBar(QWidget):
         tk = THEME_TOKENS[self._dn]
         menu.setStyleSheet(
             f"QMenu {{ background: {tk['bg_top']}; color: {tk['key_fg']}; border: 1px solid {tk['border']}; "
-            f"border-radius: 8px; padding: 4px; font-family: 'Microsoft YaHei UI'; font-size: 12px; }}"
+            f"border-radius: 8px; padding: 4px; font-family: 'LXGW WenKai'; font-size: 12px; }}"
             f"QMenu::item {{ padding: 6px 16px; border-radius: 5px; }}"
             f"QMenu::item:selected {{ background: {tk['bg_bot']}; color: {tk['accent']}; }}"
         )
-        act_kb = QAction("打开 / 收起 65% 软键盘", menu)
+        act_kb = QAction("打开 / 收起 素玄软键盘", menu)
         act_kb.triggered.connect(self.toggle_keyboard)
         menu.addAction(act_kb)
-
-        snd_on = bool(self._st.get("kb_sound", True))
-        act_snd = QAction("软键盘按键音效：已开启" if snd_on else "软键盘按键音效：已关闭", menu)
-        act_snd.triggered.connect(self._toggle_kb_sound)
-        menu.addAction(act_snd)
 
         act_hub = QAction("打开小狼毫输入法中枢", menu)
         act_hub.triggered.connect(self._open_hub)
@@ -1896,14 +2335,14 @@ class XuanjinFloatingBar(QWidget):
         cx = card_rect.center().x() + (-0.5 if side == "left" else 0.5)
         cy = card_rect.center().y()
         icon_col = tk["icon_hover"] if self._hovered else tk.get("icon_brand", tk["icon"])
-        s = 22.0
+        s = 17.5
         draw_rime_svg(p, "wolf_seal_vert", QRectF(cx - s / 2.0, cy - s / 2.0, s, s), icon_col)
 
         tick_c = QColor(icon_col)
-        tick_c.setAlpha(105)
-        p.setPen(QPen(tick_c, 1.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        p.drawLine(QPointF(cx - 4.0, cy - 19.0), QPointF(cx + 4.0, cy - 19.0))
-        p.drawLine(QPointF(cx - 4.0, cy + 19.0), QPointF(cx + 4.0, cy + 19.0))
+        tick_c.setAlpha(100)
+        p.setPen(QPen(tick_c, 0.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(cx - 3.0, cy - 15.0), QPointF(cx + 3.0, cy - 15.0))
+        p.drawLine(QPointF(cx - 3.0, cy + 15.0), QPointF(cx + 3.0, cy + 15.0))
 
     def _paint_top_island(self, p: QPainter, tk: Dict) -> None:
         pull = max(0.0, min(10.0, float(self._dock_pull_px)))
