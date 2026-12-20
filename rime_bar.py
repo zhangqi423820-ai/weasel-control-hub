@@ -1827,7 +1827,7 @@ class VoiceCaretHud(QWidget):
     def _step_wave(self) -> None:
         self._tick += 1
         if self._commit_wave > 0.0:
-            self._commit_wave += 0.075
+            self._commit_wave += 0.055
             if self._commit_wave >= 1.0:
                 # 流金光波播完：解除锁定，一次性干净跳到新文字末尾正后方
                 self._commit_wave = 0.0
@@ -1918,35 +1918,79 @@ class VoiceCaretHud(QWidget):
 
         cx = w * 0.5
         cy = h * 0.5
-        gold = QColor(tk["border_hi"] if (wave_active and self._dn == "night") else tk["accent"])
+        is_day = (self._dn == "day")
+        gold_main = QColor("#9E7229" if is_day else "#DFB970")
+        gold_bright = QColor("#C79232" if is_day else "#FAE3A8")
+        gold_core = QColor("#FFF4D6" if is_day else "#FFF9E6")
+        gold_dim = QColor("#9E7229" if is_day else "#DAB876")
+        gold_dim.setAlpha(74 if is_day else 66)
+        t_sec = self._tick * 0.028
 
         if wave_active:
-            # 已完成：流金光波 + 居中清透鎏金对勾（零文字）
-            fade = math.sin(self._commit_wave * math.pi)
-            chk_c = QColor(gold)
-            chk_c.setAlpha(max(95, min(255, int(130 + 125 * fade))))
-            p.setPen(QPen(chk_c, 1.85, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-            p.drawPolyline([
-                QPointF(cx - 5.2, cy + 0.3),
-                QPointF(cx - 1.4, cy + 4.0),
-                QPointF(cx + 5.6, cy - 3.6),
-            ])
-        elif is_recog:
-            # 识别中：3 颗流金光珠波浪追逐律动（零文字）
+            # 方案 B 已完成：所有解码光柱瞬时收拢熔成横贯流金光刃，干脆划出右端（零文字、零对勾）
+            wp = self._commit_wave
             p.setPen(Qt.PenStyle.NoPen)
-            for i in range(3):
-                ph = self._tick * 0.28 - i * 1.15
-                v = 0.5 + 0.5 * math.sin(ph)
-                dc = QColor(gold)
-                dc.setAlpha(int(95 + 160 * v))
-                rad = 1.7 + 0.85 * v
-                dx = cx + (i - 1) * 9.0
-                dy = cy - 1.6 * math.sin(ph)
-                p.setBrush(dc)
-                p.drawEllipse(QPointF(dx, dy), rad, rad)
+            if wp < 0.22:
+                k = wp / 0.22
+                bw_c = 31.0 + k * 6.0
+                bh_c = 5.5 * (1.0 - k) + 2.2 * k
+                p.setBrush(gold_bright)
+                p.drawRoundedRect(QRectF((w - bw_c) * 0.5, cy - bh_c * 0.5, bw_c, bh_c), bh_c * 0.5, bh_c * 0.5)
+            else:
+                k = min(1.0, (wp - 0.22) / 0.78)
+                ease = 1.0 - (1.0 - k) ** 3
+                head_x = 14.0 + ease * 38.0
+                tail_x = 8.0 + (ease ** 1.55) * 40.0
+                blade_w = max(0.0, head_x - tail_x)
+                if blade_w > 0.5:
+                    p.save()
+                    p.setClipPath(path)
+
+                    blade_grad = QLinearGradient(tail_x, 0.0, head_x, 0.0)
+                    c_tail = QColor(gold_bright); c_tail.setAlpha(0)
+                    blade_grad.setColorAt(0.0, c_tail)
+                    blade_grad.setColorAt(0.65, gold_main)
+                    blade_grad.setColorAt(1.0, gold_core)
+
+                    tip_back = head_x - min(5.0, blade_w * 0.25)
+                    blade_path = QPainterPath()
+                    blade_path.moveTo(tail_x, cy)
+                    blade_path.lineTo(tip_back, cy - 1.7)
+                    blade_path.lineTo(head_x, cy)
+                    blade_path.lineTo(tip_back, cy + 1.7)
+                    blade_path.closeSubpath()
+                    p.fillPath(blade_path, blade_grad)
+
+                    halo = QColor(gold_bright)
+                    halo.setAlpha(int(92 * (1.0 - k)))
+                    p.setBrush(halo)
+                    p.drawRoundedRect(QRectF(tail_x, cy - 3.2, blade_w, 6.4), 3.2, 3.2)
+                    p.restore()
+        elif is_recog:
+            # 方案 B 识别中：9 根细密高频解码柱 + 流金游标高速扫频锁相重组（强转码感、零文字）
+            p.setPen(Qt.PenStyle.NoPen)
+            n = 9
+            bar_w = 1.6
+            gap = 2.1
+            total_w = n * bar_w + (n - 1) * gap
+            start_x = (w - total_w) * 0.5
+            head_pos = (math.sin(t_sec * 5.6) * 0.5 + 0.5) * (n - 1)
+            for i in range(n):
+                dist = abs(i - head_pos)
+                focus = max(0.0, 1.0 - dist / 2.2)
+                jitter = 0.5 + 0.5 * math.sin(t_sec * 16.0 + i * 2.3)
+                bh = 3.2 + focus * 8.6 + (1.0 - focus) * jitter * 3.8
+                bx = start_x + i * (bar_w + gap)
+                if focus > 0.45:
+                    p.setBrush(gold_bright)
+                elif focus > 0.15:
+                    p.setBrush(gold_main)
+                else:
+                    p.setBrush(gold_dim)
+                p.drawRoundedRect(QRectF(bx, cy - bh * 0.5, bar_w, bh), bar_w * 0.5, bar_w * 0.5)
         else:
-            # 聆听中：居中 5 根随人声音量实时跳动的流金声纹竖条（零文字）
-            bar_c = QColor(gold)
+            # 聆听中：保留居中 5 根随人声音量实时跳动的流金声纹竖条（零文字）
+            bar_c = QColor(gold_main)
             bar_c.setAlpha(235 if self._phase == "speaking" else 175)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(bar_c)
