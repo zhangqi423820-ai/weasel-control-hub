@@ -903,6 +903,10 @@ class VoiceDictationController:
         # 仅在单段接近 18MB HTTP 物理极限（约 9.5 分钟连续无停顿）时透明切片，不设人工短上限
         http_safe_chunks = 5700
 
+        # 自适应底噪跟踪：自动吸收麦克风硬件底噪/AGC 增益/风扇声，防止恒定底噪高于阈值导致自由模式永不断句
+        noise_floor = user_vad * 0.6
+        recent_rms: List[float] = []
+
         last_audio_ts = time.monotonic()
         try:
             while not self._stop_ev.is_set():
@@ -915,21 +919,38 @@ class VoiceDictationController:
                             last_audio_ts = time.monotonic()
                             data = raw_bufs[i].raw[:n]
                             rms = _pcm_rms(data)
-                            rel_lvl = min(1.0, rms / max(0.025, user_vad * 4.0))
+
+                            # 忽略开麦前几帧近乎零的硬件静音，跟踪平稳底噪（8 帧=0.8s 内波动平缓即判定为环境底噪）
+                            if rms > 0.0002:
+                                recent_rms.append(rms)
+                                if len(recent_rms) > 8:
+                                    recent_rms.pop(0)
+                                if len(recent_rms) == 8:
+                                    r_min = min(recent_rms)
+                                    r_max = max(recent_rms)
+                                    r_avg = sum(recent_rms) / 8.0
+                                    if (r_max - r_min) < max(0.008, r_avg * 0.32):
+                                        # 平稳底噪：快速贴合真实环境底噪
+                                        noise_floor = noise_floor * 0.45 + r_avg * 0.55
+                                elif not has_speech and rms < noise_floor:
+                                    noise_floor = noise_floor * 0.8 + rms * 0.2
+
+                            eff_vad = max(user_vad, min(0.15, noise_floor * 1.45 + 0.005))
+                            rel_lvl = min(1.0, max(0.0, rms - noise_floor) / max(0.025, eff_vad * 3.0))
                             self._emit_level(rel_lvl)
 
                             if mode == "click":
                                 # 点击输入模式：全量连续录制，绝不在中途停顿时截断，手动点停一次提交
                                 seg_chunks.append(data)
-                                if rms >= user_vad:
+                                if rms >= eff_vad:
                                     has_speech = True
                                     speech_chunks += 1
                                 if len(seg_chunks) >= http_safe_chunks:
                                     self._dispatch_segment_async(b"".join(seg_chunks), provider, session_id)
                                     seg_chunks.clear()
                             else:
-                                # 自由输入模式（复刻 HajimiPet）：去偏置+高通后稳健停顿切段，并发识别保序上屏
-                                if rms >= user_vad:
+                                # 自由输入模式：去偏置 + 高通 + 自适应底噪稳健停顿切段，并发识别保序上屏
+                                if rms >= eff_vad:
                                     if not has_speech:
                                         has_speech = True
                                         seg_chunks = list(pre_roll)
