@@ -227,6 +227,15 @@ def _copy_to_clipboard_win32(text: str) -> bool:
     k32.GlobalLock.argtypes = [wintypes.HGLOBAL]
     k32.GlobalLock.restype = wintypes.LPVOID
     k32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    k32.GlobalUnlock.restype = wintypes.BOOL
+    k32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    k32.GlobalFree.restype = wintypes.HGLOBAL
+    u32.OpenClipboard.argtypes = [wintypes.HWND]
+    u32.OpenClipboard.restype = wintypes.BOOL
+    u32.EmptyClipboard.argtypes = []
+    u32.EmptyClipboard.restype = wintypes.BOOL
+    u32.CloseClipboard.argtypes = []
+    u32.CloseClipboard.restype = wintypes.BOOL
     u32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
     u32.SetClipboardData.restype = wintypes.HANDLE
     data = (text + "\x00").encode("utf-16-le")
@@ -239,12 +248,16 @@ def _copy_to_clipboard_win32(text: str) -> bool:
             return False
         ptr = k32.GlobalLock(hmem)
         if not ptr:
+            k32.GlobalFree(hmem)
             return False
         try:
             ctypes.memmove(ptr, data, len(data))
         finally:
             k32.GlobalUnlock(hmem)
-        return bool(u32.SetClipboardData(CF_UNICODETEXT, hmem))
+        if not u32.SetClipboardData(CF_UNICODETEXT, hmem):
+            k32.GlobalFree(hmem)
+            return False
+        return True
     except Exception:
         return False
     finally:
@@ -548,6 +561,31 @@ class _WAVEHDR(ctypes.Structure):
         ("lpNext", ctypes.c_void_p),
         ("reserved", _ULONG_PTR),
     ]
+
+
+_winmm.waveInOpen.argtypes = [
+    ctypes.POINTER(wintypes.HANDLE),
+    wintypes.UINT,
+    ctypes.POINTER(_WAVEFORMATEX),
+    _ULONG_PTR,
+    _ULONG_PTR,
+    wintypes.DWORD,
+]
+_winmm.waveInOpen.restype = wintypes.UINT
+_winmm.waveInPrepareHeader.argtypes = [wintypes.HANDLE, ctypes.POINTER(_WAVEHDR), wintypes.UINT]
+_winmm.waveInPrepareHeader.restype = wintypes.UINT
+_winmm.waveInAddBuffer.argtypes = [wintypes.HANDLE, ctypes.POINTER(_WAVEHDR), wintypes.UINT]
+_winmm.waveInAddBuffer.restype = wintypes.UINT
+_winmm.waveInStart.argtypes = [wintypes.HANDLE]
+_winmm.waveInStart.restype = wintypes.UINT
+_winmm.waveInStop.argtypes = [wintypes.HANDLE]
+_winmm.waveInStop.restype = wintypes.UINT
+_winmm.waveInReset.argtypes = [wintypes.HANDLE]
+_winmm.waveInReset.restype = wintypes.UINT
+_winmm.waveInUnprepareHeader.argtypes = [wintypes.HANDLE, ctypes.POINTER(_WAVEHDR), wintypes.UINT]
+_winmm.waveInUnprepareHeader.restype = wintypes.UINT
+_winmm.waveInClose.argtypes = [wintypes.HANDLE]
+_winmm.waveInClose.restype = wintypes.UINT
 
 
 def _pcm_rms(chunk: bytes) -> float:

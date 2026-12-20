@@ -691,6 +691,32 @@ class WebKeyboardWindow(QWidget):
                     self._view.page().runJavaScript(f"window.__setVoice && window.__setVoice({str(st).lower()});")
 
 
+def _install_crash_guard(tag: str) -> None:
+    import faulthandler, threading, traceback
+    from datetime import datetime
+    log_path = RIME_DIR / "app_crash.log"
+    try:
+        if log_path.exists() and log_path.stat().st_size > 256 * 1024:
+            log_path.write_text("", encoding="utf-8")
+        fh = open(log_path, "a", encoding="utf-8", buffering=1)
+        faulthandler.enable(file=fh, all_threads=True)
+        globals()["_CRASH_LOG_FH"] = fh
+    except Exception:
+        pass
+
+    def _log_exc(prefix: str, exc_type, exc_val, exc_tb) -> None:
+        try:
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            msg = f"\n[{ts}] [{tag}] {prefix}:\n" + "".join(traceback.format_exception(exc_type, exc_val, exc_tb))
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(msg)
+        except Exception:
+            pass
+
+    sys.excepthook = lambda t, v, tb: _log_exc("UNHANDLED", t, v, tb)
+    threading.excepthook = lambda args: _log_exc(f"THREAD({args.thread.name})", args.exc_type, args.exc_value, args.exc_traceback)
+
+
 def main() -> int:
     if "--self-test" in sys.argv:
         app = QApplication(sys.argv)
@@ -700,6 +726,7 @@ def main() -> int:
         print("KB_WEB_SELF_TEST_OK")
         return 0
 
+    _install_crash_guard("rime_kb_web")
     mutex_name = "Global\\RimeXuanjinWebKeyboardMutex_v1"
     _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]

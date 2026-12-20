@@ -121,15 +121,29 @@ def _send_kb_udp(msg: str) -> None:
         pass
 
 
-def _is_kb_web_running() -> bool:
+_k32_safe = ctypes.WinDLL("kernel32", use_last_error=True)
+_k32_safe.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+_k32_safe.OpenMutexW.restype = wintypes.HANDLE
+_k32_safe.CloseHandle.argtypes = [wintypes.HANDLE]
+_k32_safe.CloseHandle.restype = wintypes.BOOL
+
+
+def _is_named_mutex_alive(name: str) -> bool:
     try:
-        h = ctypes.windll.kernel32.OpenMutexW(0x00100000, False, "Global\\RimeXuanjinWebKeyboardMutex_v1")
+        h = _k32_safe.OpenMutexW(0x00100000, False, name)
+        err = ctypes.get_last_error()
         if h:
-            ctypes.windll.kernel32.CloseHandle(h)
+            _k32_safe.CloseHandle(h)
+            return True
+        if err == 5:
             return True
     except Exception:
         pass
     return False
+
+
+def _is_kb_web_running() -> bool:
+    return _is_named_mutex_alive("Global\\RimeXuanjinWebKeyboardMutex_v1")
 
 
 def _send_hub_udp(msg: str) -> None:
@@ -144,14 +158,7 @@ def _send_hub_udp(msg: str) -> None:
 
 
 def _is_hub_running() -> bool:
-    try:
-        h = ctypes.windll.kernel32.OpenMutexW(0x00100000, False, "Global\\RimeXuanjinHubMutex_v1")
-        if h:
-            ctypes.windll.kernel32.CloseHandle(h)
-            return True
-    except Exception:
-        pass
-    return False
+    return _is_named_mutex_alive("Global\\RimeXuanjinHubMutex_v1")
 
 # ── 与 AGY 启动台 100% 一致的贴边几何与手感常量 ──────────────────────────────
 EDGE_SNAP_THRESHOLD = 28
@@ -362,6 +369,12 @@ _WS_EX_TRANSPARENT = 0x00000020
 _LWA_ALPHA = 0x00000002
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _kernel32 = ctypes.windll.kernel32
+_kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+_kernel32.OpenProcess.restype = wintypes.HANDLE
+_kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+_kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+_kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+_kernel32.CloseHandle.restype = wintypes.BOOL
 _psapi = ctypes.windll.psapi
 
 
@@ -1408,6 +1421,8 @@ def _make_guid(guid_str: str) -> _COM_GUID:
 
 _CLSID_CUIAutomation = _make_guid("FF48DBA4-60EF-4201-AA87-54103EEF594E")
 _IID_IUIAutomation = _make_guid("30CBE57D-D9D0-452A-AB13-7AC5AC4825EE")
+_IID_IUIAutomationTextPattern = _make_guid("32EBA289-3583-42C9-9C59-3B6D9A1E9B6A")
+_IID_IUIAutomationTextPattern2 = _make_guid("506A921A-FCC9-409F-B23B-37EB74106872")
 _IID_IAccessible = _make_guid("618736E0-3C3D-11CF-810C-00AA00389B71")
 _UIA_TextPattern2Id = 10024
 _UIA_TextPatternId = 10014
@@ -1417,7 +1432,11 @@ _UIA_INIT_DONE = False
 
 
 def _com_vcall(ptr: ctypes.c_void_p, idx: int, restype, *args_spec):
+    if not ptr or not ptr.value:
+        raise ValueError("Null COM pointer")
     vtbl = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+    if not vtbl or not vtbl[idx]:
+        raise ValueError(f"Null COM vtable slot {idx}")
     argtypes = [a for a, _ in args_spec]
     vals = [v for _, v in args_spec]
     return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtbl[idx])(ptr, *vals)
@@ -1431,16 +1450,49 @@ def _com_release(ptr: Optional[ctypes.c_void_p]) -> None:
             pass
 
 
+_ole32 = ctypes.windll.ole32
+_ole32.CoInitialize.argtypes = [ctypes.c_void_p]
+_ole32.CoInitialize.restype = ctypes.c_long
+_ole32.CoCreateInstance.argtypes = [
+    ctypes.POINTER(_COM_GUID),
+    ctypes.c_void_p,
+    wintypes.DWORD,
+    ctypes.POINTER(_COM_GUID),
+    ctypes.POINTER(ctypes.c_void_p),
+]
+_ole32.CoCreateInstance.restype = ctypes.c_long
+
+_oleaut32 = ctypes.windll.oleaut32
+_oleaut32.SafeArrayGetLBound.argtypes = [ctypes.c_void_p, wintypes.UINT, ctypes.POINTER(ctypes.c_long)]
+_oleaut32.SafeArrayGetLBound.restype = ctypes.c_long
+_oleaut32.SafeArrayGetUBound.argtypes = [ctypes.c_void_p, wintypes.UINT, ctypes.POINTER(ctypes.c_long)]
+_oleaut32.SafeArrayGetUBound.restype = ctypes.c_long
+_oleaut32.SafeArrayAccessData.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+_oleaut32.SafeArrayAccessData.restype = ctypes.c_long
+_oleaut32.SafeArrayUnaccessData.argtypes = [ctypes.c_void_p]
+_oleaut32.SafeArrayUnaccessData.restype = ctypes.c_long
+_oleaut32.SafeArrayDestroy.argtypes = [ctypes.c_void_p]
+_oleaut32.SafeArrayDestroy.restype = ctypes.c_long
+
+_oleacc = ctypes.windll.oleacc
+_oleacc.AccessibleObjectFromWindow.argtypes = [
+    wintypes.HWND,
+    wintypes.DWORD,
+    ctypes.POINTER(_COM_GUID),
+    ctypes.POINTER(ctypes.c_void_p),
+]
+_oleacc.AccessibleObjectFromWindow.restype = ctypes.c_long
+
+
 def _get_uia_instance() -> Optional[ctypes.c_void_p]:
     global _UIA_INSTANCE, _UIA_INIT_DONE
     if _UIA_INIT_DONE:
         return _UIA_INSTANCE
     _UIA_INIT_DONE = True
     try:
-        ole32 = ctypes.windll.ole32
-        ole32.CoInitialize(None)
+        _ole32.CoInitialize(None)
         uia = ctypes.c_void_p()
-        hr = ole32.CoCreateInstance(
+        hr = _ole32.CoCreateInstance(
             ctypes.byref(_CLSID_CUIAutomation),
             None,
             1,
@@ -1456,7 +1508,6 @@ def _get_uia_instance() -> Optional[ctypes.c_void_p]:
 
 def _extract_rect_from_uia_range(tr: ctypes.c_void_p) -> Optional[Tuple[float, float, float, float]]:
     """从 IUIAutomationTextRange 提取物理像素边界矩形 (left, top, width, height)。"""
-    oleaut32 = ctypes.windll.oleaut32
     psa = ctypes.c_void_p()
     # IUIAutomationTextRange::GetBoundingRectangles = vtable index 10
     hr = _com_vcall(tr, 10, ctypes.c_long, (ctypes.POINTER(ctypes.c_void_p), ctypes.byref(psa)))
@@ -1465,12 +1516,12 @@ def _extract_rect_from_uia_range(tr: ctypes.c_void_p) -> Optional[Tuple[float, f
     try:
         lb = ctypes.c_long(0)
         ub = ctypes.c_long(-1)
-        oleaut32.SafeArrayGetLBound(psa, 1, ctypes.byref(lb))
-        oleaut32.SafeArrayGetUBound(psa, 1, ctypes.byref(ub))
+        _oleaut32.SafeArrayGetLBound(psa, 1, ctypes.byref(lb))
+        _oleaut32.SafeArrayGetUBound(psa, 1, ctypes.byref(ub))
         cnt = ub.value - lb.value + 1
         if cnt >= 4:
             pdata = ctypes.c_void_p()
-            if oleaut32.SafeArrayAccessData(psa, ctypes.byref(pdata)) == 0 and pdata.value:
+            if _oleaut32.SafeArrayAccessData(psa, ctypes.byref(pdata)) == 0 and pdata.value:
                 try:
                     arr = ctypes.cast(pdata, ctypes.POINTER(ctypes.c_double))
                     # 取最后一个矩形（选区或文本末尾即光标竖线位置）
@@ -1479,9 +1530,9 @@ def _extract_rect_from_uia_range(tr: ctypes.c_void_p) -> Optional[Tuple[float, f
                     if (l != 0.0 or t != 0.0) and h > 2.0:
                         return (l, t, w, h)
                 finally:
-                    oleaut32.SafeArrayUnaccessData(psa)
+                    _oleaut32.SafeArrayUnaccessData(psa)
     finally:
-        oleaut32.SafeArrayDestroy(psa)
+        _oleaut32.SafeArrayDestroy(psa)
     return None
 
 
@@ -1495,9 +1546,14 @@ def _get_caret_rect_uia() -> Optional[Tuple[float, float, float, float]]:
         # IUIAutomation::GetFocusedElement = vtable index 8
         if _com_vcall(uia, 8, ctypes.c_long, (ctypes.POINTER(ctypes.c_void_p), ctypes.byref(elem))) != 0 or not elem.value:
             return None
-        # 1a. TextPattern2::GetCaretRange (vtable index 10)
+        # 1a. IUIAutomationElement::GetCurrentPatternAs (vtable[14]) -> TextPattern2::GetCaretRange (vtable[10])
         pat2 = ctypes.c_void_p()
-        if _com_vcall(elem, 16, ctypes.c_long, (ctypes.c_int, _UIA_TextPattern2Id), (ctypes.POINTER(ctypes.c_void_p), ctypes.byref(pat2))) == 0 and pat2.value:
+        if _com_vcall(
+            elem, 14, ctypes.c_long,
+            (ctypes.c_int, _UIA_TextPattern2Id),
+            (ctypes.POINTER(_COM_GUID), ctypes.byref(_IID_IUIAutomationTextPattern2)),
+            (ctypes.POINTER(ctypes.c_void_p), ctypes.byref(pat2)),
+        ) == 0 and pat2.value:
             try:
                 is_active = wintypes.BOOL(0)
                 tr = ctypes.c_void_p()
@@ -1510,12 +1566,17 @@ def _get_caret_rect_uia() -> Optional[Tuple[float, float, float, float]]:
                         _com_release(tr)
             finally:
                 _com_release(pat2)
-        # 1b. TextPattern::GetSelection (vtable index 3)
+        # 1b. IUIAutomationElement::GetCurrentPatternAs (vtable[14]) -> TextPattern::GetSelection (vtable[5])
         pat1 = ctypes.c_void_p()
-        if _com_vcall(elem, 16, ctypes.c_long, (ctypes.c_int, _UIA_TextPatternId), (ctypes.POINTER(ctypes.c_void_p), ctypes.byref(pat1))) == 0 and pat1.value:
+        if _com_vcall(
+            elem, 14, ctypes.c_long,
+            (ctypes.c_int, _UIA_TextPatternId),
+            (ctypes.POINTER(_COM_GUID), ctypes.byref(_IID_IUIAutomationTextPattern)),
+            (ctypes.POINTER(ctypes.c_void_p), ctypes.byref(pat1)),
+        ) == 0 and pat1.value:
             try:
                 rng_arr = ctypes.c_void_p()
-                if _com_vcall(pat1, 3, ctypes.c_long, (ctypes.POINTER(ctypes.c_void_p), ctypes.byref(rng_arr))) == 0 and rng_arr.value:
+                if _com_vcall(pat1, 5, ctypes.c_long, (ctypes.POINTER(ctypes.c_void_p), ctypes.byref(rng_arr))) == 0 and rng_arr.value:
                     try:
                         length = ctypes.c_int(0)
                         if _com_vcall(rng_arr, 3, ctypes.c_long, (ctypes.POINTER(ctypes.c_int), ctypes.byref(length))) == 0 and length.value > 0:
@@ -1541,9 +1602,8 @@ def _get_caret_rect_uia() -> Optional[Tuple[float, float, float, float]]:
 def _get_caret_rect_msaa(hwnd: int) -> Optional[Tuple[float, float, float, float]]:
     """二级追踪：MSAA AccessibleObjectFromWindow(OBJID_CARET)（覆盖 Firefox、Qt、WPF、传统 RichEdit）."""
     try:
-        oleacc = ctypes.windll.oleacc
         acc = ctypes.c_void_p()
-        hr = oleacc.AccessibleObjectFromWindow(
+        hr = _oleacc.AccessibleObjectFromWindow(
             wintypes.HWND(hwnd),
             wintypes.DWORD(_OBJID_CARET & 0xFFFFFFFF),
             ctypes.byref(_IID_IAccessible),
@@ -3029,6 +3089,32 @@ class XuanjinFloatingBar(QWidget):
             draw_rime_svg(p, "wolf_brush", QRectF(card_rect.center().x() - s / 2.0, card_rect.center().y() - s / 2.0, s, s), icon_col)
 
 
+def _install_crash_guard(tag: str) -> None:
+    import faulthandler, threading, traceback
+    from datetime import datetime
+    log_path = RIME_DIR / "app_crash.log"
+    try:
+        if log_path.exists() and log_path.stat().st_size > 256 * 1024:
+            log_path.write_text("", encoding="utf-8")
+        fh = open(log_path, "a", encoding="utf-8", buffering=1)
+        faulthandler.enable(file=fh, all_threads=True)
+        globals()["_CRASH_LOG_FH"] = fh
+    except Exception:
+        pass
+
+    def _log_exc(prefix: str, exc_type, exc_val, exc_tb) -> None:
+        try:
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            msg = f"\n[{ts}] [{tag}] {prefix}:\n" + "".join(traceback.format_exception(exc_type, exc_val, exc_tb))
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(msg)
+        except Exception:
+            pass
+
+    sys.excepthook = lambda t, v, tb: _log_exc("UNHANDLED", t, v, tb)
+    threading.excepthook = lambda args: _log_exc(f"THREAD({args.thread.name})", args.exc_type, args.exc_value, args.exc_traceback)
+
+
 def main() -> int:
     if "--self-test" in sys.argv:
         app = QApplication(sys.argv)
@@ -3042,6 +3128,7 @@ def main() -> int:
         print("BAR_V4_SELF_TEST_OK")
         return 0
 
+    _install_crash_guard("rime_bar")
     mutex_name = "Global\\RimeXuanjinFloatingBarMutex_v4"
     _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
