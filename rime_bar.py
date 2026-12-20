@@ -1389,29 +1389,242 @@ class _GUITHREADINFO(ctypes.Structure):
     ]
 
 
-def _get_caret_or_cursor_pos() -> QPoint:
-    """优先获取前台窗口真实文本光标屏幕坐标；自绘光标软件取不到时回退至鼠标指针附近。"""
+class _COM_GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+def _make_guid(guid_str: str) -> _COM_GUID:
+    import uuid
+    return _COM_GUID.from_buffer_copy(uuid.UUID(guid_str).bytes_le)
+
+
+_CLSID_CUIAutomation = _make_guid("FF48DBA4-60EF-4201-AA87-54103EEF594E")
+_IID_IUIAutomation = _make_guid("30CBE57D-D9D0-452A-AB13-7AC5AC4825EE")
+_IID_IAccessible = _make_guid("618736E0-3C3D-11CF-810C-00AA00389B71")
+_UIA_TextPattern2Id = 10024
+_UIA_TextPatternId = 10014
+_OBJID_CARET = -8
+_UIA_INSTANCE: Optional[ctypes.c_void_p] = None
+_UIA_INIT_DONE = False
+
+
+def _com_vcall(ptr: ctypes.c_void_p, idx: int, restype, *args_spec):
+    vtbl = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+    argtypes = [a for a, _ in args_spec]
+    vals = [v for _, v in args_spec]
+    return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtbl[idx])(ptr, *vals)
+
+
+def _com_release(ptr: Optional[ctypes.c_void_p]) -> None:
+    if ptr and ptr.value:
+        try:
+            _com_vcall(ptr, 2, ctypes.c_ulong)
+        except Exception:
+            pass
+
+
+def _get_uia_instance() -> Optional[ctypes.c_void_p]:
+    global _UIA_INSTANCE, _UIA_INIT_DONE
+    if _UIA_INIT_DONE:
+        return _UIA_INSTANCE
+    _UIA_INIT_DONE = True
     try:
-        user32 = ctypes.windll.user32
-        fg = user32.GetForegroundWindow()
-        if fg:
-            tid = user32.GetWindowThreadProcessId(fg, None)
-            info = _GUITHREADINFO()
-            info.cbSize = ctypes.sizeof(_GUITHREADINFO)
-            if tid and user32.GetGUIThreadInfo(tid, ctypes.byref(info)):
-                if info.hwndCaret:
-                    pt = wintypes.POINT(info.rcCaret.left, info.rcCaret.bottom)
-                    if user32.ClientToScreen(info.hwndCaret, ctypes.byref(pt)):
-                        if pt.x > 0 or pt.y > 0:
-                            return QPoint(int(pt.x), int(pt.y) + 8)
+        ole32 = ctypes.windll.ole32
+        ole32.CoInitialize(None)
+        uia = ctypes.c_void_p()
+        hr = ole32.CoCreateInstance(
+            ctypes.byref(_CLSID_CUIAutomation),
+            None,
+            1,
+            ctypes.byref(_IID_IUIAutomation),
+            ctypes.byref(uia),
+        )
+        if hr == 0 and uia.value:
+            _UIA_INSTANCE = uia
     except Exception:
-        pass
+        _UIA_INSTANCE = None
+    return _UIA_INSTANCE
+
+
+def _extract_rect_from_uia_range(tr: ctypes.c_void_p) -> Optional[Tuple[float, float, float, float]]:
+    """从 IUIAutomationTextRange 提取物理像素边界矩形 (left, top, width, height)。"""
+    oleaut32 = ctypes.windll.oleaut32
+    psa = ctypes.c_void_p()
+    # IUIAutomationTextRange::GetBoundingRectangles = vtable index 10
+    hr = _com_vcall(tr, 10, ctypes.c_long, (ctypes.POINTER(ctypes.c_void_p), ctypes.byref(psa)))
+    if hr != 0 or not psa.value:
+        return None
+    try:
+        lb = ctypes.c_long(0)
+        ub = ctypes.c_long(-1)
+        oleaut32.SafeArrayGetLBound(psa, 1, ctypes.byref(lb))
+        oleaut32.SafeArrayGetUBound(psa, 1, ctypes.byref(ub))
+        cnt = ub.value - lb.value + 1
+        if cnt >= 4:
+            pdata = ctypes.c_void_p()
+            if oleaut32.SafeArrayAccessData(psa, ctypes.byref(pdata)) == 0 and pdata.value:
+                try:
+                    arr = ctypes.cast(pdata, ctypes.POINTER(ctypes.c_double))
+                    # 取最后一个矩形（选区或文本末尾即光标竖线位置）
+                    base = cnt - 4
+                    l, t, w, h = float(arr[base]), float(arr[base + 1]), float(arr[base + 2]), float(arr[base + 3])
+                    if (l != 0.0 or t != 0.0) and h > 2.0:
+                        return (l, t, w, h)
+                finally:
+                    oleaut32.SafeArrayUnaccessData(psa)
+    finally:
+        oleaut32.SafeArrayDestroy(psa)
+    return None
+
+
+def _get_caret_rect_uia() -> Optional[Tuple[float, float, float, float]]:
+    """一级追踪：Windows UI Automation（原生支持 Win11 记事本、Chrome/Edge、VS Code、Electron、Office、微信等）."""
+    uia = _get_uia_instance()
+    if not uia:
+        return None
+    elem = ctypes.c_void_p()
+    try:
+        # IUIAutomation::GetFocusedElement = vtable index 8
+        if _com_vcall(uia, 8, ctypes.c_long, (ctypes.POINTER(ctypes.c_void_p), ctypes.byref(elem))) != 0 or not elem.value:
+            return None
+        # 1a. TextPattern2::GetCaretRange (vtable index 10)
+        pat2 = ctypes.c_void_p()
+        if _com_vcall(elem, 16, ctypes.c_long, (ctypes.c_int, _UIA_TextPattern2Id), (ctypes.POINTER(ctypes.c_void_p), ctypes.byref(pat2))) == 0 and pat2.value:
+            try:
+                is_active = wintypes.BOOL(0)
+                tr = ctypes.c_void_p()
+                if _com_vcall(pat2, 10, ctypes.c_long, (ctypes.POINTER(wintypes.BOOL), ctypes.byref(is_active)), (ctypes.POINTER(ctypes.c_void_p), ctypes.byref(tr))) == 0 and tr.value:
+                    try:
+                        rc = _extract_rect_from_uia_range(tr)
+                        if rc:
+                            return rc
+                    finally:
+                        _com_release(tr)
+            finally:
+                _com_release(pat2)
+        # 1b. TextPattern::GetSelection (vtable index 3)
+        pat1 = ctypes.c_void_p()
+        if _com_vcall(elem, 16, ctypes.c_long, (ctypes.c_int, _UIA_TextPatternId), (ctypes.POINTER(ctypes.c_void_p), ctypes.byref(pat1))) == 0 and pat1.value:
+            try:
+                rng_arr = ctypes.c_void_p()
+                if _com_vcall(pat1, 3, ctypes.c_long, (ctypes.POINTER(ctypes.c_void_p), ctypes.byref(rng_arr))) == 0 and rng_arr.value:
+                    try:
+                        length = ctypes.c_int(0)
+                        if _com_vcall(rng_arr, 3, ctypes.c_long, (ctypes.POINTER(ctypes.c_int), ctypes.byref(length))) == 0 and length.value > 0:
+                            tr = ctypes.c_void_p()
+                            if _com_vcall(rng_arr, 4, ctypes.c_long, (ctypes.c_int, 0), (ctypes.POINTER(ctypes.c_void_p), ctypes.byref(tr))) == 0 and tr.value:
+                                try:
+                                    rc = _extract_rect_from_uia_range(tr)
+                                    if rc:
+                                        return rc
+                                finally:
+                                    _com_release(tr)
+                    finally:
+                        _com_release(rng_arr)
+            finally:
+                _com_release(pat1)
+    except Exception:
+        return None
+    finally:
+        _com_release(elem)
+    return None
+
+
+def _get_caret_rect_msaa(hwnd: int) -> Optional[Tuple[float, float, float, float]]:
+    """二级追踪：MSAA AccessibleObjectFromWindow(OBJID_CARET)（覆盖 Firefox、Qt、WPF、传统 RichEdit）."""
+    try:
+        oleacc = ctypes.windll.oleacc
+        acc = ctypes.c_void_p()
+        hr = oleacc.AccessibleObjectFromWindow(
+            wintypes.HWND(hwnd),
+            wintypes.DWORD(_OBJID_CARET & 0xFFFFFFFF),
+            ctypes.byref(_IID_IAccessible),
+            ctypes.byref(acc),
+        )
+        if hr != 0 or not acc.value:
+            return None
+        try:
+            class _VARIANT(ctypes.Structure):
+                _fields_ = [("vt", wintypes.WORD), ("r1", wintypes.WORD), ("r2", wintypes.WORD), ("r3", wintypes.WORD), ("val", ctypes.c_longlong), ("pad", ctypes.c_longlong)]
+            var_child = _VARIANT()
+            var_child.vt = 3  # VT_I4 (CHILDID_SELF = 0)
+            var_child.val = 0
+            px, py, pw, ph = ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0)
+            # IAccessible::accLocation = vtable index 22
+            hr2 = _com_vcall(
+                acc, 22, ctypes.c_long,
+                (ctypes.POINTER(ctypes.c_long), ctypes.byref(px)),
+                (ctypes.POINTER(ctypes.c_long), ctypes.byref(py)),
+                (ctypes.POINTER(ctypes.c_long), ctypes.byref(pw)),
+                (ctypes.POINTER(ctypes.c_long), ctypes.byref(ph)),
+                (_VARIANT, var_child),
+            )
+            if hr2 == 0 and (px.value != 0 or py.value != 0) and ph.value > 2:
+                return (float(px.value), float(py.value), float(pw.value), float(ph.value))
+        finally:
+            _com_release(acc)
+    except Exception:
+        return None
+    return None
+
+
+def _phys_to_qt_point(px: float, py: float) -> QPoint:
+    """将 Windows 物理像素坐标精确换算为 Qt 逻辑坐标（兼容 125%/150%/200% 多屏缩放）."""
+    scr = QApplication.primaryScreen()
+    dpr = float(scr.devicePixelRatio()) if scr else 1.0
+    if dpr <= 0.1:
+        dpr = 1.0
+    return QPoint(int(round(px / dpr)), int(round(py / dpr)))
+
+
+def _get_caret_or_cursor_pos(hud_h: int = 28) -> Tuple[QPoint, bool]:
+    """全应用三级光标追踪：UI Automation -> MSAA OBJID_CARET -> Win32 GetGUIThreadInfo -> 鼠标兜底。
+    返回 (浮标左上角逻辑坐标, 是否命中真实文本光标)；命中光标时紧贴光标竖线 `|` 正后方。
+    """
+    rc: Optional[Tuple[float, float, float, float]] = _get_caret_rect_uia()
+    if rc is None:
+        try:
+            user32 = ctypes.windll.user32
+            fg = user32.GetForegroundWindow()
+            if fg:
+                tid = user32.GetWindowThreadProcessId(fg, None)
+                info = _GUITHREADINFO()
+                info.cbSize = ctypes.sizeof(_GUITHREADINFO)
+                focus_hwnd = fg
+                if tid and user32.GetGUIThreadInfo(tid, ctypes.byref(info)):
+                    if info.hwndCaret:
+                        pt = wintypes.POINT(info.rcCaret.left, info.rcCaret.top)
+                        if user32.ClientToScreen(info.hwndCaret, ctypes.byref(pt)):
+                            ch = max(14, int(info.rcCaret.bottom - info.rcCaret.top))
+                            cw = max(1, int(info.rcCaret.right - info.rcCaret.left))
+                            if pt.x > 0 or pt.y > 0:
+                                rc = (float(pt.x), float(pt.y), float(cw), float(ch))
+                    if info.hwndFocus:
+                        focus_hwnd = info.hwndFocus
+                if rc is None:
+                    rc = _get_caret_rect_msaa(focus_hwnd) or _get_caret_rect_msaa(fg)
+        except Exception:
+            rc = None
+
+    if rc is not None:
+        l, t, w, h = rc
+        # 紧贴文字最后面光标竖线 `|` 正后方（水平留 10px 呼吸距，垂直与当前行文字中心对齐）
+        anchor_phys_x = l + max(2.0, w)
+        anchor_phys_y = t + h * 0.5
+        qpt = _phys_to_qt_point(anchor_phys_x, anchor_phys_y)
+        return QPoint(qpt.x() + 10, int(qpt.y() - hud_h * 0.5)), True
+
     cur = QCursor.pos()
-    return QPoint(cur.x() + 14, cur.y() + 18)
+    return QPoint(cur.x() + 14, cur.y() + 18), False
 
 
 class VoiceCaretHud(QWidget):
-    """素玄光标跟随迷你动态声纹浮标（鼠标完全穿透、绝不抢焦点、隐藏态零定时器开销）."""
+    """素玄光标跟随迷你动态声纹浮标（全应用三级实时追光标、鼠标穿透、隐藏零开销）."""
 
     def __init__(self, dn: str = "night") -> None:
         super().__init__(None)
@@ -1433,11 +1646,15 @@ class VoiceCaretHud(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.setFixedSize(142, 28)
+        self.setFixedSize(134, 26)
 
         self._anim_timer = QTimer(self)
         self._anim_timer.setInterval(45)
         self._anim_timer.timeout.connect(self._step_wave)
+
+        self._track_timer = QTimer(self)
+        self._track_timer.setInterval(140)
+        self._track_timer.timeout.connect(self._reposition)
 
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
@@ -1453,14 +1670,15 @@ class VoiceCaretHud(QWidget):
         self._target_lvl = max(0.0, min(1.0, float(lvl)))
 
     def _reposition(self) -> None:
-        pt = _get_caret_or_cursor_pos()
+        pt, _ = _get_caret_or_cursor_pos(self.height())
         scr = QApplication.screenAt(pt) or QApplication.primaryScreen()
         nx, ny = pt.x(), pt.y()
         if scr:
             av = scr.availableGeometry()
             nx = max(av.left() + 8, min(nx, av.right() - self.width() - 8))
             ny = max(av.top() + 8, min(ny, av.bottom() - self.height() - 8))
-        self.move(nx, ny)
+        if abs(nx - self.x()) > 1 or abs(ny - self.y()) > 1:
+            self.move(nx, ny)
 
     def set_phase(self, phase: str, text: str = "") -> None:
         self._phase = phase
@@ -1468,23 +1686,28 @@ class VoiceCaretHud(QWidget):
         self._hide_timer.stop()
         if phase == "idle":
             self._anim_timer.stop()
+            self._track_timer.stop()
             self.hide()
             return
+        self._reposition()
         if not self.isVisible():
-            self._reposition()
             self.show()
             apply_no_activate_style(self)
         if phase in ("listening", "speaking", "recognizing"):
             if not self._anim_timer.isActive():
                 self._anim_timer.start()
+            if not self._track_timer.isActive():
+                self._track_timer.start()
         else:
             self._anim_timer.stop()
+            self._track_timer.stop()
             self._hide_timer.start()
         self.update()
 
     def _auto_hide(self) -> None:
         if self._phase in ("committed", "error", "idle"):
             self._anim_timer.stop()
+            self._track_timer.stop()
             self.hide()
 
     def _step_wave(self) -> None:

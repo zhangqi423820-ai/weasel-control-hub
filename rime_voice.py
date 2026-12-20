@@ -81,6 +81,8 @@ def load_voice_secrets() -> Dict[str, Any]:
         "custom_model": "whisper-1",
         "vad_threshold": 0.012,
         "silence_cut_sec": 1.2,
+        "hotwords": "",
+        "auto_punct": True,
     }
     try:
         if SECRETS_PATH.exists():
@@ -117,12 +119,20 @@ def resolve_asr_config(provider: Optional[str] = None) -> Dict[str, str]:
         base_url = preset["base_url"]
         model = preset["model"]
     api_key = str((sec.get("keys") or {}).get(pid) or "").strip()
+    hotwords = str(sec.get("hotwords") or "").strip()
+    auto_punct = bool(sec.get("auto_punct", True))
+    prompt_parts: List[str] = []
+    if auto_punct:
+        prompt_parts.append("请使用规范简体中文标点符号（逗号、句号、问号、感叹号），短句和短语也请自然断句并补全标点。")
+    if hotwords:
+        prompt_parts.append(f"常见专有名词与热词：{hotwords}。")
     return {
         "provider": pid,
         "label": preset["label"],
         "base_url": base_url,
         "model": model,
         "api_key": api_key,
+        "prompt": " ".join(prompt_parts).strip(),
     }
 
 
@@ -238,7 +248,9 @@ def transcribe_wav_bytes(wav_bytes: bytes, provider: Optional[str] = None, timeo
     if not api_key and cfg["provider"] != "custom":
         return False, f"未配置 {cfg['label']} API Key"
 
-    fields = {"model": model, "response_format": "json"}
+    fields: Dict[str, str] = {"model": model, "response_format": "json", "language": "zh"}
+    if cfg.get("prompt"):
+        fields["prompt"] = cfg["prompt"]
     body, content_type = _build_multipart(fields, "file", "speech.wav", "audio/wav", wav_bytes)
     headers = {
         "Content-Type": content_type,

@@ -46,14 +46,54 @@ def _draw_any_svg(painter: QPainter, name: str, rect: QRectF, color: QColor) -> 
     draw_rime_svg(painter, name, rect, color)
 
 
+def _detect_rime_user_dir(script_dir: Path) -> Path:
+    """自动探测小狼毫用户配置目录：若脚本就在 Rime 用户目录中则直接复用，否则读注册表/APPDATA。"""
+    if (script_dir / "default.yaml").exists() or (script_dir / "weasel.yaml").exists():
+        return script_dir
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Rime\Weasel") as k:
+            val, _ = winreg.QueryValueEx(k, "RimeUserDir")
+            if val and Path(val).exists():
+                return Path(val)
+    except Exception:
+        pass
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        cand = Path(appdata) / "Rime"
+        if cand.exists():
+            return cand
+    return script_dir
+
+
+def _detect_weasel_install_dir() -> Path:
+    """自动探测小狼毫安装目录（兼容任意版本号与安装盘符）。"""
+    for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for sub in (r"Software\Rime\Weasel", r"Software\WOW6432Node\Rime\Weasel"):
+            try:
+                with winreg.OpenKey(root, sub) as k:
+                    val, _ = winreg.QueryValueEx(k, "WeaselRoot")
+                    if val and (Path(val) / "WeaselDeployer.exe").exists():
+                        return Path(val)
+            except Exception:
+                pass
+    for base in (Path(r"C:\Program Files\Rime"), Path(r"C:\Program Files (x86)\Rime"), Path(r"D:\Program Files\Rime")):
+        if base.exists():
+            cands = sorted(base.glob("weasel-*"), reverse=True)
+            for c in cands:
+                if (c / "WeaselDeployer.exe").exists():
+                    return c
+    return Path(r"C:\Program Files\Rime\weasel-0.18.0")
+
+
 RIME_DIR = Path(__file__).resolve().parent
+RIME_USER_DIR = _detect_rime_user_dir(RIME_DIR)
 ASSETS_DIR = RIME_DIR / "assets"
 HUB_CFG = RIME_DIR / "hub_state.json"
-WEASEL_YAML = RIME_DIR / "weasel.custom.yaml"
-DEFAULT_YAML = RIME_DIR / "default.custom.yaml"
-CUSTOM_PHRASE = RIME_DIR / "custom_phrase.txt"
+WEASEL_YAML = RIME_USER_DIR / "weasel.custom.yaml"
+DEFAULT_YAML = RIME_USER_DIR / "default.custom.yaml"
+CUSTOM_PHRASE = RIME_USER_DIR / "custom_phrase.txt"
 
-WEASEL_DIR = Path(r"C:\Program Files\Rime\weasel-0.18.0")
+WEASEL_DIR = _detect_weasel_install_dir()
 WEASEL_DEPLOYER = WEASEL_DIR / "WeaselDeployer.exe"
 WEASEL_SERVER = WEASEL_DIR / "WeaselServer.exe"
 AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -179,7 +219,7 @@ def get_autostart_enabled() -> bool:
 
 
 def set_autostart_enabled(enabled: bool) -> None:
-    """管理当前用户的 Windows 开机自启注册表项，并同步停用旧计划任务防止冲突。"""
+    """管理当前用户的 Windows 开机自启注册表项。"""
     pyw = Path(sys.executable).with_name("pythonw.exe")
     exe = str(pyw if pyw.exists() else Path(sys.executable))
     bar_script = str(RIME_DIR / "rime_bar.py")
@@ -194,17 +234,6 @@ def set_autostart_enabled(enabled: bool) -> None:
                     pass
     except Exception:
         pass
-    # 若存在历史旧计划任务，在关闭自启时静默停用，避免开机重复拉起
-    if not enabled:
-        try:
-            subprocess.Popen(
-                ["schtasks", "/Change", "/TN", "RimeBar_AGY", "/DISABLE"],
-                creationflags=subprocess.CREATE_NO_WINDOW,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except Exception:
-            pass
 
 
 def notify_bar_theme_sync(dn: str, mode: str) -> None:
@@ -1304,6 +1333,21 @@ class VoiceSettingsDialog(QDialog):
             root, "voice_wave", "停顿断句间隔", 6, 40, sil_int, lambda v: f"{v / 10.0:.1f}s",
         )
 
+        hw_row = QHBoxLayout()
+        hw_row.setSpacing(6)
+        hw_ico = SvgIconWidget("cat_book", 14)
+        hw_lbl = QLabel("自定义热词")
+        hw_lbl.setFixedWidth(64)
+        self._row_icons.append(hw_ico)
+        self._labels.append(hw_lbl)
+        self.hotwords_edit = QLineEdit(str(self._sec.get("hotwords", "")))
+        self.hotwords_edit.setPlaceholderText("顿号分隔，如：金丹、炼气化神、元婴、三花聚顶")
+        self.hotwords_edit.setFixedHeight(28)
+        hw_row.addWidget(hw_ico)
+        hw_row.addWidget(hw_lbl)
+        hw_row.addWidget(self.hotwords_edit, 1)
+        root.addLayout(hw_row)
+
         self.status_lbl = QLabel("静音时能量留在金线左侧 · 说话时跨过金线即可自动断句上屏")
         self.status_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.status_lbl.setFixedHeight(25)
@@ -1394,6 +1438,8 @@ class VoiceSettingsDialog(QDialog):
             sec["custom_model"] = self.model_edit.text().strip() or "whisper-1"
         sec["vad_threshold"] = round(self.vad_sl.value() / 1000.0, 4)
         sec["silence_cut_sec"] = round(self.sil_cut_sl.value() / 10.0, 2)
+        sec["hotwords"] = self.hotwords_edit.text().strip()
+        sec["auto_punct"] = True
         save_voice_secrets(sec)
 
     def _run_test(self) -> None:
@@ -1452,7 +1498,7 @@ class VoiceSettingsDialog(QDialog):
             f"QLineEdit:focus {{ border-color: {p['line_active']}; }}"
             f"QLineEdit:read-only {{ color: {p['ink_muted']}; background: {p['surface_alt']}; }}"
         )
-        for w in (self.key_edit, self.url_edit, self.model_edit):
+        for w in (self.key_edit, self.url_edit, self.model_edit, self.hotwords_edit):
             w.setStyleSheet(edit_css)
         btn_sub = (
             f"QPushButton {{ background: {p['surface']}; color: {p['ink']}; border: 1px solid {p['line_soft']}; "
