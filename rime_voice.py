@@ -181,11 +181,47 @@ class _INPUT(ctypes.Structure):
     _fields_ = [("type", wintypes.DWORD), ("u", _INPUT_U)]
 
 
-def type_unicode_text(text: str) -> None:
-    """将识别到的文本直接以 UTF-16 Unicode 事件注入当前焦点输入框。"""
+def _copy_to_clipboard_win32(text: str) -> bool:
+    """纯 Win32 写入剪贴板（零第三方依赖），用于管理员权限窗口拦截 SendInput 时的自动兜底。"""
     if not text:
-        return
-    # 按 UTF-16LE 拆分为 16-bit code units（完整兼容常用汉字与补充平面字符）
+        return False
+    CF_UNICODETEXT = 13
+    GMEM_MOVEABLE = 0x0002
+    k32 = ctypes.windll.kernel32
+    u32 = ctypes.windll.user32
+    k32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    k32.GlobalAlloc.restype = wintypes.HGLOBAL
+    k32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    k32.GlobalLock.restype = wintypes.LPVOID
+    k32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    u32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    u32.SetClipboardData.restype = wintypes.HANDLE
+    data = (text + "\x00").encode("utf-16-le")
+    if not u32.OpenClipboard(None):
+        return False
+    try:
+        u32.EmptyClipboard()
+        hmem = k32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+        if not hmem:
+            return False
+        ptr = k32.GlobalLock(hmem)
+        if not ptr:
+            return False
+        try:
+            ctypes.memmove(ptr, data, len(data))
+        finally:
+            k32.GlobalUnlock(hmem)
+        return bool(u32.SetClipboardData(CF_UNICODETEXT, hmem))
+    except Exception:
+        return False
+    finally:
+        u32.CloseClipboard()
+
+
+def type_unicode_text(text: str) -> bool:
+    """将识别到的文本直接以 UTF-16 Unicode 事件注入当前焦点输入框；返回 False 表示被系统权限拦截。"""
+    if not text:
+        return True
     raw_u16 = text.encode("utf-16-le")
     units = struct.unpack(f"<{len(raw_u16) // 2}H", raw_u16)
     items: List[_INPUT] = []
@@ -199,13 +235,63 @@ def type_unicode_text(text: str) -> None:
         items.append(_INPUT(type=_INPUT_KEYBOARD, u=_INPUT_U(ki=_KEYBDINPUT(wVk=0, wScan=u, dwFlags=_KEYEVENTF_UNICODE, time=0, dwExtraInfo=0))))
         items.append(_INPUT(type=_INPUT_KEYBOARD, u=_INPUT_U(ki=_KEYBDINPUT(wVk=0, wScan=u, dwFlags=_KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP, time=0, dwExtraInfo=0))))
     if not items:
-        return
-    # 整段一次性批量注入，避免文字分段拖沓往外跳
+        return True
     chunk_sz = 2000
+    total_sent = 0
     for i in range(0, len(items), chunk_sz):
         batch = items[i : i + chunk_sz]
         arr = (_INPUT * len(batch))(*batch)
-        _user32.SendInput(len(batch), ctypes.byref(arr), ctypes.sizeof(_INPUT))
+        sent = int(_user32.SendInput(len(batch), ctypes.byref(arr), ctypes.sizeof(_INPUT)))
+        total_sent += sent
+    if total_sent == 0:
+        _copy_to_clipboard_win32(text)
+        return False
+    return True
+
+
+def _log_voice_error(msg: str) -> None:
+    """记录语音识别异常到本地日志（不随开源仓库上传），便于排查上游报错。"""
+    try:
+        log_path = BASE_DIR / "voice_error.log"
+        if log_path.exists() and log_path.stat().st_size > 200_000:
+            lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-200:]
+            log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        with log_path.open("a", encoding="utf-8") as fp:
+            fp.write(f"[{ts}] {msg}\n")
+    except Exception:
+        pass
+
+
+def _classify_asr_http_error(code: int, detail: str, label: str) -> Tuple[str, bool]:
+    """将常见上游 ASR HTTP 报错翻译为人话提示，并返回是否值得自动重试。"""
+    low = (detail or "").lower()
+    if code == 402 or any(k in low for k in ("insufficient", "quota", "balance", "credit", "billing", "arrearage", "余额", "欠费", "额度")):
+        return f"{label} 额度或余额不足，请充值或切换语音接口", False
+    if code == 401:
+        return f"{label} API Key 无效或已过期，请在设置中核对", False
+    if code == 403:
+        return f"{label} 账号无权限或被限制访问（HTTP 403）", False
+    if code == 429:
+        return f"{label} 请求过快触发限流，请稍后再试", True
+    if code in (400, 404, 422):
+        if any(k in low for k in ("too short", "empty", "duration", "audio", "过短", "无声")):
+            return "录音过短或未检测到有效人声", False
+        return f"{label} 模型名或接口地址配置有误（HTTP {code}）", False
+    if code in (500, 502, 503, 504):
+        return f"{label} 云端服务临时繁忙（HTTP {code}）", True
+    return f"{label} 上游接口报错（HTTP {code}）", False
+
+
+def _classify_asr_network_error(exc: Exception, label: str) -> Tuple[str, bool]:
+    low = str(exc).lower()
+    if isinstance(exc, TimeoutError) or "timed out" in low or "timeout" in low:
+        return f"{label} 网络请求超时，请检查网络或代理", True
+    if "ssl" in low or "certificate" in low or "eof occurred" in low:
+        return f"{label} 安全连接失败，请检查网络或代理设置", True
+    if any(k in low for k in ("refused", "getaddrinfo", "name or service", "unreachable", "reset")):
+        return f"无法连接 {label}，请检查网络或代理", True
+    return f"{label} 请求异常：{str(exc)[:50]}", False
 
 
 # ── 标准 OpenAI /v1/audio/transcriptions Multipart 上传 ──────────────────────
@@ -258,25 +344,40 @@ def transcribe_wav_bytes(wav_bytes: bytes, provider: Optional[str] = None, timeo
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
-    req = urllib.request.Request(base_url, data=body, headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+    last_err = ""
+    for attempt in range(2):
+        req = urllib.request.Request(base_url, data=body, headers=headers, method="POST")
         try:
-            parsed = json.loads(raw)
-            text = str(parsed.get("text") or parsed.get("transcript") or "").strip()
-        except json.JSONDecodeError:
-            text = raw.strip()
-        return True, text
-    except urllib.error.HTTPError as he:
-        detail = ""
-        try:
-            detail = he.read().decode("utf-8", errors="replace")[:180]
-        except Exception:
-            detail = str(he)
-        return False, f"HTTP {he.code}: {detail}"
-    except Exception as exc:
-        return False, str(exc)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(raw)
+                text = str(parsed.get("text") or parsed.get("transcript") or "").strip()
+            except json.JSONDecodeError:
+                text = raw.strip()
+            return True, text
+        except urllib.error.HTTPError as he:
+            detail = ""
+            try:
+                detail = he.read().decode("utf-8", errors="replace")[:260]
+            except Exception:
+                detail = str(he)
+            friendly, retryable = _classify_asr_http_error(int(he.code), detail, cfg["label"])
+            _log_voice_error(f"provider={cfg['provider']} attempt={attempt + 1} HTTP {he.code}: {detail}")
+            last_err = friendly
+            if retryable and attempt == 0:
+                time.sleep(0.6)
+                continue
+            return False, friendly
+        except Exception as exc:
+            friendly, retryable = _classify_asr_network_error(exc, cfg["label"])
+            _log_voice_error(f"provider={cfg['provider']} attempt={attempt + 1} EXC: {exc}")
+            last_err = friendly
+            if retryable and attempt == 0:
+                time.sleep(0.6)
+                continue
+            return False, friendly
+    return False, last_err or "语音识别失败"
 
 
 def test_asr_connection(provider: Optional[str] = None) -> Tuple[bool, str]:
@@ -559,10 +660,13 @@ class VoiceDictationController:
 
             if committed_texts:
                 joined = "".join(committed_texts)
-                type_unicode_text(joined)
+                typed_ok = type_unicode_text(joined)
                 self._emit_phase("committed", "聆听中" if self._active else "")
                 if self._on_status:
-                    self._on_status(f"已上屏 {len(joined)} 字")
+                    if typed_ok:
+                        self._on_status(f"已上屏 {len(joined)} 字")
+                    else:
+                        self._on_status("目标窗口权限受限，文字已复制到剪贴板，按 Ctrl+V 粘贴")
                 if self._active and still_pending == 0:
                     def _back_to_listen() -> None:
                         time.sleep(0.48)
@@ -570,9 +674,11 @@ class VoiceDictationController:
                             self._emit_phase("listening", "聆听中")
                     threading.Thread(target=_back_to_listen, daemon=True).start()
             elif err_msg:
-                self._emit_phase("error", "识别失败")
+                self._emit_phase("error", err_msg)
                 if self._on_status:
-                    self._on_status(f"识别失败：{err_msg}")
+                    self._on_status(err_msg)
+                if any(k in err_msg for k in ("额度", "余额", "API Key", "密钥", "配置有误", "无权限")):
+                    self.stop()
             elif still_pending == 0:
                 self._emit_phase("listening" if self._active else "idle", "聆听中" if self._active else "")
 
@@ -625,6 +731,7 @@ class VoiceDictationController:
         # 仅在单段接近 18MB HTTP 物理极限（约 9.5 分钟连续无停顿）时透明切片，不设人工短上限
         http_safe_chunks = 5700
 
+        last_audio_ts = time.monotonic()
         try:
             while not self._stop_ev.is_set():
                 got_any = False
@@ -633,6 +740,7 @@ class VoiceDictationController:
                         got_any = True
                         n = int(hdrs[i].dwBytesRecorded)
                         if n > 0:
+                            last_audio_ts = time.monotonic()
                             data = raw_bufs[i].raw[:n]
                             rms = _pcm_rms(data)
                             rel_lvl = min(1.0, rms / max(0.025, user_vad * 4.0))
@@ -679,6 +787,12 @@ class VoiceDictationController:
                         hdrs[i].dwBytesRecorded = 0
                         _winmm.waveInAddBuffer(hwi, ctypes.byref(hdrs[i]), ctypes.sizeof(_WAVEHDR))
                 if not got_any:
+                    if time.monotonic() - last_audio_ts >= 3.5:
+                        _log_voice_error("mic_stall: no audio frames received for 3.5s")
+                        if self._on_status:
+                            self._on_status("麦克风无音频输入，请检查设备是否断开或被占用")
+                        self._emit_phase("error", "麦克风无音频输入")
+                        break
                     time.sleep(0.02)
         finally:
             self._emit_level(0.0)

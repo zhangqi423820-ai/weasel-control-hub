@@ -37,6 +37,7 @@ from PySide6.QtCore import (
     QFileSystemWatcher,
     QPoint,
     QPointF,
+    QRect,
     QRectF,
     Qt,
     QTimer,
@@ -48,6 +49,7 @@ from PySide6.QtGui import (
     QColor,
     QCursor,
     QFont,
+    QFontMetrics,
     QLinearGradient,
     QMouseEvent,
     QPainter,
@@ -1997,11 +1999,121 @@ class VoiceCaretHud(QWidget):
                 p.drawRoundedRect(QRectF(bx, cy - bh * 0.5, 2.1, bh), 1.05, 1.05)
 
 
+class VoiceToastPopup(QWidget):
+    """素玄同风格轻量无焦点提示胶囊（展示额度不足/网络超时/麦克风异常/剪贴板兜底等明确人话提示）."""
+
+    def __init__(self, dn: str = "night", owner: Optional[QWidget] = None) -> None:
+        super().__init__(None)
+        self._dn = dn
+        self._owner = owner
+        self._msg = ""
+        self._is_err = True
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+            | Qt.WindowType.WindowTransparentForInput
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.setInterval(4200)
+        self._hide_timer.timeout.connect(self.hide)
+
+    def set_theme(self, dn: str) -> None:
+        self._dn = dn
+        if self.isVisible():
+            self.update()
+
+    def show_message(self, msg: str, is_error: bool = True, duration_ms: int = 4200) -> None:
+        txt = (msg or "").strip()
+        if not txt:
+            return
+        self._msg = txt
+        self._is_err = is_error
+        f = QFont(self.font())
+        f.setPointSize(9)
+        f.setWeight(QFont.Weight.Medium)
+        fm = QFontMetrics(f)
+        tw = fm.horizontalAdvance(txt)
+        w = max(130, min(360, tw + 34))
+        h = 30
+        self.setFixedSize(w, h)
+        self._reposition()
+        self.show()
+        apply_no_activate_style(self)
+        self.update()
+        self._hide_timer.start(duration_ms)
+
+    def _reposition(self) -> None:
+        owner = self._owner
+        scr = QApplication.primaryScreen()
+        if owner is not None and owner.isVisible():
+            g = owner.frameGeometry()
+            scr = QApplication.screenAt(g.center()) or scr
+            av = scr.availableGeometry() if scr else QRect(0, 0, 1920, 1080)
+            nx = g.center().x() - self.width() // 2
+            ny = g.top() - self.height() - 10
+            if ny < av.top() + 8:
+                ny = g.bottom() + 10
+            nx = max(av.left() + 10, min(nx, av.right() - self.width() - 10))
+            ny = max(av.top() + 10, min(ny, av.bottom() - self.height() - 10))
+            self.move(nx, ny)
+        elif scr:
+            av = scr.availableGeometry()
+            self.move(av.right() - self.width() - 24, av.bottom() - self.height() - 56)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        tk = THEME_TOKENS[self._dn]
+        w = float(self.width())
+        h = float(self.height())
+        r = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
+        path = QPainterPath()
+        path.addRoundedRect(r, 12.0, 12.0)
+
+        bg = QColor(tk["bg_top"])
+        bg.setAlpha(244 if self._dn == "night" else 250)
+        p.fillPath(path, bg)
+
+        is_day = (self._dn == "day")
+        if self._is_err:
+            accent = QColor("#C6433A" if is_day else "#E86B61")
+        else:
+            accent = QColor("#9E7229" if is_day else "#DFB970")
+
+        bd = QColor(accent)
+        bd.setAlpha(210)
+        p.setPen(QPen(bd, 1.05))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(path)
+
+        # 左侧状态圆点
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(accent)
+        p.drawEllipse(QPointF(14.0, h * 0.5), 3.4, 3.4)
+
+        # 提示文本
+        f = QFont(self.font())
+        f.setPointSize(9)
+        f.setWeight(QFont.Weight.Medium)
+        p.setFont(f)
+        p.setPen(QColor(tk.get("key_fg", tk["icon"])))
+        text_rect = QRectF(24.0, 0.0, w - 32.0, h)
+        p.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self._msg)
+
+
 # ── 素玄桌面悬浮状态栏 ───────────────────────────────────────────────────────
 class XuanjinFloatingBar(QWidget):
     voice_state_sig = Signal(bool)
     voice_level_sig = Signal(float)
     voice_phase_sig = Signal(str, str)
+    voice_status_sig = Signal(str)
 
     def __init__(self) -> None:
         super().__init__(None)
@@ -2060,12 +2172,21 @@ class XuanjinFloatingBar(QWidget):
         lay.setSpacing(2)
 
         self._voice_active: bool = False
+        self._dock_voice_tick: int = 0
+        self._dock_voice_level: float = 0.0
+        self._dock_voice_timer = QTimer(self)
+        self._dock_voice_timer.setInterval(65)
+        self._dock_voice_timer.timeout.connect(self._step_dock_voice_anim)
+
         self._voice_hud = VoiceCaretHud(self._dn, bar_owner=self)
+        self._voice_toast = VoiceToastPopup(self._dn, owner=self)
         self.voice_state_sig.connect(self._apply_voice_ui_state, Qt.ConnectionType.QueuedConnection)
-        self.voice_level_sig.connect(self._voice_hud.set_level, Qt.ConnectionType.QueuedConnection)
+        self.voice_level_sig.connect(self._on_voice_level, Qt.ConnectionType.QueuedConnection)
         self.voice_phase_sig.connect(self._voice_hud.set_phase, Qt.ConnectionType.QueuedConnection)
+        self.voice_status_sig.connect(self._on_voice_status, Qt.ConnectionType.QueuedConnection)
         self._voice_ctrl = VoiceDictationController(
             on_state_changed=lambda active: self.voice_state_sig.emit(bool(active)),
+            on_status=lambda msg: self.voice_status_sig.emit(str(msg)),
             on_level=lambda lvl: self.voice_level_sig.emit(float(lvl)),
             on_phase=lambda phase, txt: self.voice_phase_sig.emit(str(phase), str(txt)),
         )
@@ -2440,10 +2561,36 @@ class XuanjinFloatingBar(QWidget):
         self._btn_punct.set_svg("punct_zh" if self._st["zh_punct"] else "punct_en")
         save_bar_state(self._st)
 
+    def _on_voice_level(self, lvl: float) -> None:
+        self._dock_voice_level = max(0.0, min(1.0, float(lvl)))
+        self._voice_hud.set_level(self._dock_voice_level)
+
+    def _on_voice_status(self, msg: str) -> None:
+        txt = (msg or "").strip()
+        if not txt or txt.startswith("已上屏"):
+            return
+        is_err = not ("剪贴板" in txt)
+        self._voice_toast.set_theme(self._dn)
+        self._voice_toast.show_message(txt, is_error=is_err, duration_ms=4600 if is_err else 3600)
+
+    def _step_dock_voice_anim(self) -> None:
+        self._dock_voice_tick += 1
+        if self._is_docked or self._voice_active:
+            self.update()
+        else:
+            self._dock_voice_timer.stop()
+
     def _apply_voice_ui_state(self, active: bool, broadcast_kb: bool = True) -> None:
         self._voice_active = bool(active)
         self._btn_voice.set_svg("voice_wave" if self._voice_active else "voice_mic")
         self._btn_voice.set_active(self._voice_active)
+        if self._voice_active:
+            if not self._dock_voice_timer.isActive():
+                self._dock_voice_timer.start()
+        else:
+            self._dock_voice_timer.stop()
+            self._dock_voice_level = 0.0
+        self.update()
         if broadcast_kb:
             _send_kb_udp("voice_state:1" if self._voice_active else "voice_state:0")
 
@@ -2783,24 +2930,53 @@ class XuanjinFloatingBar(QWidget):
             p.setPen(QPen(rail_c, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             p.drawLine(QPointF(edge_x, card_rect.top() + 10.0), QPointF(edge_x, card_rect.bottom() - 10.0))
 
-        bd_c = QColor(tk["border_hi"] if (self._hovered or self._dock_dragging_axis or pull_ratio > 0.3) else tk["border"])
-        bd_c.setAlpha(215 if (self._hovered or pull_ratio > 0.2) else int(tk.get("border_alpha", 140)))
-        p.setPen(QPen(bd_c, 0.95 + (0.25 if pull_ratio > 0.3 else 0.0), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        voice_on = bool(self._voice_active)
+        v_pulse = 0.5 + 0.5 * math.sin(self._dock_voice_tick * 0.24) if voice_on else 0.0
+
+        bd_c = QColor(tk["border_hi"] if (voice_on or self._hovered or self._dock_dragging_axis or pull_ratio > 0.3) else tk["border"])
+        if voice_on:
+            bd_c.setAlpha(int(175 + 75 * v_pulse))
+            bd_w = 1.2 + 0.25 * v_pulse
+        else:
+            bd_c.setAlpha(215 if (self._hovered or pull_ratio > 0.2) else int(tk.get("border_alpha", 140)))
+            bd_w = 0.95 + (0.25 if pull_ratio > 0.3 else 0.0)
+        p.setPen(QPen(bd_c, bd_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawPath(stroke_path)
 
-        # 居中绘制官方原版小狼毫徽标（流金品牌色着色）+ 上下极克制流金微点呼应竖向耳标体量
+        # 居中绘制官方原版小狼毫徽标（流金品牌色着色）+ 贴边语音态实时流金声纹与呼吸光点
         cx = card_rect.center().x() + (-0.5 if side == "left" else 0.5)
         cy = card_rect.center().y()
-        icon_col = tk["icon_hover"] if self._hovered else tk.get("icon_brand", tk["icon"])
+        icon_col = tk["icon_hover"] if (self._hovered or voice_on) else tk.get("icon_brand", tk["icon"])
         s = 17.5
         draw_rime_svg(p, "wolf_seal_vert", QRectF(cx - s / 2.0, cy - s / 2.0, s, s), icon_col)
 
-        tick_c = QColor(icon_col)
-        tick_c.setAlpha(100)
-        p.setPen(QPen(tick_c, 0.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        p.drawLine(QPointF(cx - 3.0, cy - 15.0), QPointF(cx + 3.0, cy - 15.0))
-        p.drawLine(QPointF(cx - 3.0, cy + 15.0), QPointF(cx + 3.0, cy + 15.0))
+        if voice_on:
+            is_day = (self._dn == "day")
+            g_bright = QColor("#C79232" if is_day else "#FAE3A8")
+            g_main = QColor("#9E7229" if is_day else "#DFB970")
+            # 顶部呼吸流金光点
+            halo = QColor(g_bright)
+            halo.setAlpha(int(55 + 65 * v_pulse))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(halo)
+            p.drawEllipse(QPointF(cx, cy - 15.0), 3.6 + 0.8 * v_pulse, 3.6 + 0.8 * v_pulse)
+            p.setBrush(g_bright)
+            p.drawEllipse(QPointF(cx, cy - 15.0), 1.8, 1.8)
+            # 底部 3 根实时跳动的迷你流金声纹竖条
+            lvl = max(0.18, self._dock_voice_level)
+            p.setBrush(g_main)
+            for idx, wgt in enumerate((0.68, 1.0, 0.72)):
+                wave = 0.5 + 0.5 * math.sin(self._dock_voice_tick * 0.42 + idx * 1.4)
+                bh = max(2.6, min(8.2, 2.8 + (3.2 * wave + 3.8 * lvl) * wgt))
+                bx = cx - 4.5 + idx * 3.6
+                p.drawRoundedRect(QRectF(bx, cy + 15.5 - bh * 0.5, 1.8, bh), 0.9, 0.9)
+        else:
+            tick_c = QColor(icon_col)
+            tick_c.setAlpha(100)
+            p.setPen(QPen(tick_c, 0.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(QPointF(cx - 3.0, cy - 15.0), QPointF(cx + 3.0, cy - 15.0))
+            p.drawLine(QPointF(cx - 3.0, cy + 15.0), QPointF(cx + 3.0, cy + 15.0))
 
     def _paint_top_island(self, p: QPainter, tk: Dict) -> None:
         pull = max(0.0, min(10.0, float(self._dock_pull_px)))
@@ -2825,15 +3001,32 @@ class XuanjinFloatingBar(QWidget):
             p.fillPath(fill_path, QColor(tk["bg_top"]))
         p.restore()
 
-        bd_c = QColor(tk["border_hi"] if self._hovered else tk["border"])
-        bd_c.setAlpha(215 if self._hovered else int(tk.get("border_alpha", 140)))
-        p.setPen(QPen(bd_c, 0.95, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        voice_on = bool(self._voice_active)
+        v_pulse = 0.5 + 0.5 * math.sin(self._dock_voice_tick * 0.24) if voice_on else 0.0
+        bd_c = QColor(tk["border_hi"] if (voice_on or self._hovered) else tk["border"])
+        bd_c.setAlpha(int(175 + 75 * v_pulse) if voice_on else (215 if self._hovered else int(tk.get("border_alpha", 140))))
+        p.setPen(QPen(bd_c, 1.2 if voice_on else 0.95, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawPath(stroke_path)
 
-        icon_col = tk["icon_hover"] if self._hovered else tk.get("icon_brand", tk["icon"])
+        icon_col = tk["icon_hover"] if (self._hovered or voice_on) else tk.get("icon_brand", tk["icon"])
         s = 19.0
-        draw_rime_svg(p, "wolf_brush", QRectF(card_rect.center().x() - s / 2.0, card_rect.center().y() - s / 2.0, s, s), icon_col)
+        if voice_on:
+            is_day = (self._dn == "day")
+            g_bright = QColor("#C79232" if is_day else "#FAE3A8")
+            icx = card_rect.center().x() - 9.0
+            icy = card_rect.center().y()
+            draw_rime_svg(p, "wolf_brush", QRectF(icx - s / 2.0, icy - s / 2.0, s, s), icon_col)
+            lvl = max(0.18, self._dock_voice_level)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(g_bright)
+            for idx, wgt in enumerate((0.68, 1.0, 0.72)):
+                wave = 0.5 + 0.5 * math.sin(self._dock_voice_tick * 0.42 + idx * 1.4)
+                bh = max(3.0, min(9.5, 3.0 + (3.5 * wave + 4.2 * lvl) * wgt))
+                bx = card_rect.center().x() + 5.0 + idx * 3.8
+                p.drawRoundedRect(QRectF(bx, icy - bh * 0.5, 1.9, bh), 0.95, 0.95)
+        else:
+            draw_rime_svg(p, "wolf_brush", QRectF(card_rect.center().x() - s / 2.0, card_rect.center().y() - s / 2.0, s, s), icon_col)
 
 
 def main() -> int:
