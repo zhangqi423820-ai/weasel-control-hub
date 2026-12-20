@@ -97,6 +97,7 @@ CUSTOM_PHRASE = RIME_USER_DIR / "custom_phrase.txt"
 WEASEL_DIR = _detect_weasel_install_dir()
 WEASEL_DEPLOYER = WEASEL_DIR / "WeaselDeployer.exe"
 WEASEL_SERVER = WEASEL_DIR / "WeaselServer.exe"
+WEASEL_SETUP = WEASEL_DIR / "WeaselSetup.exe"
 AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_REG_NAME = "RimeXuanjinBar"
 
@@ -159,6 +160,13 @@ SHIFT_MODES = [
     ("commit_text", "上屏汉字并切英文"),
 ]
 
+CAPS_MODES = [
+    ("clear", "清除编码并切大写"),
+    ("commit_code", "提交编码并切大写"),
+    ("commit_text", "上屏汉字并切大写"),
+    ("noop", "禁用 Caps 切英文"),
+]
+
 FONTS = [
     ("LXGW WenKai", "霞鹜文楷"),
     ("Microsoft YaHei UI", "微软雅黑"),
@@ -176,12 +184,17 @@ DEFAULT_STATE = {
     "opacity_pct": 100,
     "corner_radius": 10,
     "schema": "rime_ice",
+    "enabled_schemas": ["rime_ice"],
     "shift_action": "commit_code",
+    "caps_action": "clear",
     "emoji_enabled": True,
     "traditional": False,
     "ascii_punct": False,
     "full_shape": False,
     "inline_preedit": True,
+    "enable_user_dict": True,
+    "display_tray_icon": False,
+    "ascii_apps": [],
     "kb_switch": "brown",
     "kb_hover_snd": "silk",
     "kb_fx": "off",
@@ -330,6 +343,7 @@ def build_rime_configs(st: Dict) -> None:
     radius = int(st.get("corner_radius", 10))
     horiz = "true" if st.get("horizontal", True) else "false"
     inline_pre = "true" if st.get("inline_preedit", True) else "false"
+    tray_ico = "true" if st.get("display_tray_icon", False) else "false"
 
     if dn == "day":
         back = hex_to_argb("#FDF7EF", alpha)
@@ -365,7 +379,7 @@ def build_rime_configs(st: Dict) -> None:
     color_scheme_dark: xuanjin_active
     horizontal: {horiz}
     inline_preedit: {inline_pre}
-    display_tray_icon: false
+    display_tray_icon: {tray_ico}
     font_face: "{font_str}"
     label_font_face: "{font_str}"
     comment_font_face: "{font_str}"
@@ -409,44 +423,186 @@ def build_rime_configs(st: Dict) -> None:
       nextpage_color: {label}
       prevpage_color: {label}
 """
+    raw_apps = st.get("ascii_apps") or []
+    clean_apps: List[str] = []
+    seen_apps = set()
+    for a in raw_apps:
+        name = str(a).strip().lower()
+        if not name:
+            continue
+        if not name.endswith(".exe"):
+            name += ".exe"
+        if name not in seen_apps:
+            seen_apps.add(name)
+            clean_apps.append(name)
+    if clean_apps:
+        app_lines = ["\n  app_options:"]
+        for exe_name in clean_apps:
+            safe_exe = exe_name.replace('"', "")
+            app_lines.append(f'    "{safe_exe}":')
+            app_lines.append("      ascii_mode: true")
+        weasel_yaml += "\n".join(app_lines) + "\n"
+
     WEASEL_YAML.write_text(weasel_yaml, encoding="utf-8")
 
-    schema = st.get("schema", "rime_ice")
+    schema = str(st.get("schema", "rime_ice"))
+    raw_enabled = st.get("enabled_schemas") or [schema]
+    valid_ids = {sid for sid, _ in SCHEMAS}
+    enabled_list: List[str] = []
+    for sid in [schema, *raw_enabled]:
+        s_str = str(sid).strip()
+        if s_str in valid_ids and s_str not in enabled_list:
+            enabled_list.append(s_str)
+    if not enabled_list:
+        enabled_list = ["rime_ice"]
+
     page_size = int(st.get("page_size", 7))
-    shift_act = st.get("shift_action", "commit_code")
+    shift_act = str(st.get("shift_action", "commit_code"))
+    caps_act = str(st.get("caps_action", "clear"))
+    schema_yaml_lines = "\n".join(f"    - schema: {sid}" for sid in enabled_list)
     default_yaml = f"""patch:
   schema_list:
-    - schema: {schema}
+{schema_yaml_lines}
   menu/page_size: {page_size}
   ascii_composer/switch_key/Shift_L: {shift_act}
   ascii_composer/switch_key/Shift_R: {shift_act}
+  ascii_composer/switch_key/Caps_Lock: {caps_act}
 """
     DEFAULT_YAML.write_text(default_yaml, encoding="utf-8")
 
-    sw_map = parse_schema_switch_indices(schema)
     punct_val = 1 if st.get("ascii_punct", False) else 0
     trad_val = 1 if st.get("traditional", False) else 0
     emoji_val = 1 if st.get("emoji_enabled", True) else 0
     full_val = 1 if st.get("full_shape", False) else 0
+    user_dict_str = "true" if st.get("enable_user_dict", True) else "false"
 
-    sw_lines = []
-    for name, val in (
-        ("ascii_punct", punct_val),
-        ("traditionalization", trad_val),
-        ("emoji", emoji_val),
-        ("full_shape", full_val),
-    ):
-        if name in sw_map:
-            sw_lines.append(f"  switches/@{sw_map[name]}/reset: {val}")
+    for sid in enabled_list:
+        sw_map = parse_schema_switch_indices(sid)
+        sw_lines = []
+        for name, val in (
+            ("ascii_punct", punct_val),
+            ("traditionalization", trad_val),
+            ("emoji", emoji_val),
+            ("full_shape", full_val),
+        ):
+            if name in sw_map:
+                sw_lines.append(f"  switches/@{sw_map[name]}/reset: {val}")
+        schema_custom_yaml = (
+            "patch:\n"
+            "  translator/enable_completion: true\n"
+            f"  translator/enable_user_dict: {user_dict_str}\n"
+            "  translator/spelling_hints: 0\n"
+            + "\n".join(sw_lines)
+            + "\n"
+        )
+        (RIME_DIR / f"{sid}.custom.yaml").write_text(schema_custom_yaml, encoding="utf-8")
 
-    schema_custom_yaml = (
-        "patch:\n"
-        "  translator/enable_completion: true\n"
-        "  translator/spelling_hints: 0\n"
-        + "\n".join(sw_lines)
-        + "\n"
-    )
-    (RIME_DIR / f"{schema}.custom.yaml").write_text(schema_custom_yaml, encoding="utf-8")
+
+def open_weasel_setup() -> None:
+    if WEASEL_SETUP.exists():
+        subprocess.Popen([str(WEASEL_SETUP)])
+
+
+def open_weasel_logs() -> None:
+    temp_dir = Path(os.environ.get("TEMP") or os.environ.get("TMP") or str(Path.home()))
+    try:
+        logs = sorted(
+            [p for p in temp_dir.glob("rime.weasel.*") if p.is_file()],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if logs:
+            os.startfile(str(logs[0]))
+            return
+    except Exception:
+        pass
+    try:
+        os.startfile(str(temp_dir))
+    except Exception:
+        pass
+
+
+def _list_running_user_exes() -> List[str]:
+    """扫描当前本机正在运行的常见应用与游戏进程名（过滤系统后台噪声，便于一键加白名单）."""
+    ignore = {
+        "system", "registry", "smss.exe", "csrss.exe", "wininit.exe", "services.exe",
+        "lsass.exe", "svchost.exe", "fontdrvhost.exe", "dwm.exe", "sihost.exe",
+        "taskhostw.exe", "explorer.exe", "ctfmon.exe", "conhost.exe", "dllhost.exe",
+        "runtimebroker.exe", "searchhost.exe", "startmenuexperiencehost.exe",
+        "shellexperiencehost.exe", "textinputhost.exe", "securityhealthsystray.exe",
+        "securityhealthservice.exe", "spoolsv.exe", "msmpeng.exe", "nissrv.exe",
+        "audiodg.exe", "wmiprvse.exe", "weaselserver.exe", "python.exe", "pythonw.exe",
+        "tasklist.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "windowsterminal.exe",
+    }
+    found: List[str] = []
+    seen = set()
+    try:
+        out = subprocess.check_output(
+            ["tasklist", "/FO", "CSV", "/NH"],
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            timeout=3,
+        ).decode("gbk", errors="ignore")
+        for line in out.splitlines():
+            parts = [p.strip().strip('"') for p in line.split(",")]
+            if not parts:
+                continue
+            exe = parts[0].strip().lower()
+            if exe.endswith(".exe") and exe not in ignore and exe not in seen:
+                seen.add(exe)
+                found.append(exe)
+    except Exception:
+        pass
+    found.sort()
+    return found
+
+
+def _parse_custom_phrases(path: Path) -> Tuple[List[str], List[Tuple[str, str, str]]]:
+    """解析 Rime custom_phrase.txt，无损保留文件头注释与 Tab 分隔短语条目。"""
+    headers: List[str] = []
+    entries: List[Tuple[str, str, str]] = []
+    if not path.exists():
+        headers = [
+            "# Rime table",
+            "# coding: utf-8",
+            "#@/db_name\tcustom_phrase.txt",
+            "#@/db_type\ttabledb",
+            "# 此行之后不能写注释",
+        ]
+        return headers, entries
+    in_header = True
+    for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        s = raw.strip()
+        if in_header and (s == "" or s.startswith("#")):
+            headers.append(raw)
+            continue
+        in_header = False
+        if not s or s.startswith("#"):
+            continue
+        parts = raw.split("\t")
+        if len(parts) >= 2:
+            text = parts[0].strip()
+            code = parts[1].strip()
+            weight = parts[2].strip() if len(parts) >= 3 else ""
+            if text and code:
+                entries.append((text, code, weight))
+    return headers, entries
+
+
+def _save_custom_phrases(path: Path, headers: List[str], entries: List[Tuple[str, str, str]]) -> None:
+    """原子写回 custom_phrase.txt，确保 Rime 格式严格兼容。"""
+    lines = list(headers)
+    if lines and lines[-1].strip() != "":
+        lines.append("")
+    for text, code, weight in entries:
+        t = text.replace("\t", " ").strip()
+        c = code.replace("\t", "").strip()
+        w = weight.replace("\t", "").strip()
+        if not t or not c:
+            continue
+        lines.append(f"{t}\t{c}\t{w}" if w else f"{t}\t{c}")
+    tmp = path.with_suffix(".txt.tmp")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def run_weasel_cmd_async(arg: str) -> None:
@@ -1724,6 +1880,495 @@ class VoiceSettingsDialog(QDialog):
         self._drag_pos = None
 
 
+class _XuanjinSubDialog(QDialog):
+    """素玄·国潮鎏金无边框子弹窗基类（全套自定义标题栏、云纹底图与流金细框，零原生割裂感）."""
+
+    def __init__(self, parent: QWidget, title: str, icon_name: str, dn: str, pal: Dict, ui_font: str, width: int = 420) -> None:
+        super().__init__(parent)
+        self._dn = dn
+        self._pal = pal
+        self._ui_font = ui_font
+        self._drag_pos: Optional[QPoint] = None
+        self._bg_pix: Optional[QPixmap] = None
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.Dialog
+            | Qt.WindowType.WindowStaysOnTopHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setModal(True)
+        self.setFixedWidth(width)
+
+        self._outer = QVBoxLayout(self)
+        self._outer.setContentsMargins(18, 16, 18, 16)
+        self._outer.setSpacing(10)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
+        self._ico = SvgIconWidget(icon_name, 17)
+        self._ico.set_color(pal["gold"])
+        self._title_lbl = QLabel(title)
+        self._title_lbl.setStyleSheet(
+            f'color: {pal["ink"]}; font-family: "{ui_font}", "Microsoft YaHei UI"; '
+            f'font-size: 14px; font-weight: 700; background: transparent;'
+        )
+        self._close_btn = SvgIconButton("close", "关闭")
+        self._close_btn.set_colors(pal)
+        self._close_btn.clicked.connect(self.reject)
+        hdr.addWidget(self._ico)
+        hdr.addWidget(self._title_lbl)
+        hdr.addStretch()
+        hdr.addWidget(self._close_btn)
+        self._outer.addLayout(hdr)
+
+    def _input_qss(self) -> str:
+        p = self._pal
+        return (
+            f'QLineEdit {{ background: {p["surface"]}; color: {p["ink"]}; '
+            f'border: 1px solid {p["line_soft"]}; border-radius: 7px; '
+            f'padding: 5px 9px; font-family: "{self._ui_font}", "Microsoft YaHei UI"; font-size: 12px; }}'
+            f'QLineEdit:focus {{ border: 1px solid {p["line_active"]}; }}'
+        )
+
+    def _btn_qss(self, primary: bool = False) -> str:
+        p = self._pal
+        if primary:
+            fg = "#11151B" if self._dn == "night" else "#FDF7EF"
+            return (
+                f'QPushButton {{ background: {p["gold"]}; color: {fg}; border: none; border-radius: 7px; '
+                f'padding: 6px 14px; font-family: "{self._ui_font}", "Microsoft YaHei UI"; '
+                f'font-size: 12px; font-weight: 700; }}'
+                f'QPushButton:hover {{ background: {p["gold_hi"]}; }}'
+            )
+        return (
+            f'QPushButton {{ background: {p["surface"]}; color: {p["ink"]}; '
+            f'border: 1px solid {p["line_soft"]}; border-radius: 7px; padding: 5px 10px; '
+            f'font-family: "{self._ui_font}", "Microsoft YaHei UI"; font-size: 11.5px; }}'
+            f'QPushButton:hover {{ background: {p["surface_hover"]}; border-color: {p["line_active"]}; color: {p["gold"]}; }}'
+        )
+
+    def _scroll_qss(self) -> str:
+        p = self._pal
+        return (
+            f'QScrollArea {{ background: transparent; border: none; }}'
+            f'QWidget#subListBody {{ background: transparent; }}'
+            f'QScrollBar:vertical {{ background: transparent; width: 6px; margin: 2px 0; }}'
+            f'QScrollBar::handle:vertical {{ background: {p["scroll"]}; border-radius: 3px; min-height: 24px; }}'
+            f'QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0px; }}'
+        )
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 14.0, 14.0)
+        painter.setClipPath(path)
+        bg_path = RIME_DIR / "assets" / (f"bg_xuanjin_{self._dn}.png")
+        if self._bg_pix is None and bg_path.exists():
+            self._bg_pix = QPixmap(str(bg_path))
+        if self._bg_pix and not self._bg_pix.isNull():
+            painter.drawPixmap(self.rect(), self._bg_pix)
+        else:
+            painter.fillPath(path, QColor(self._pal["paper"]))
+        painter.setClipping(False)
+        bd = QColor(self._pal["gold"])
+        bd.setAlpha(155)
+        painter.setPen(QPen(bd, 1.0))
+        painter.drawPath(path)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, event):
+        if self._drag_pos is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+
+    def mouseReleaseEvent(self, event):
+        self._drag_pos = None
+
+
+class SchemaManagerDialog(_XuanjinSubDialog):
+    """多输入方案共存管理弹窗（启用多个方案后，打字时可用 Ctrl+` 或 F4 随时切换）."""
+
+    def __init__(self, parent: QWidget, primary_schema: str, enabled: List[str], dn: str, pal: Dict, ui_font: str) -> None:
+        super().__init__(parent, "多方案共存管理", "layers", dn, pal, ui_font, width=380)
+        self._primary = primary_schema
+        self._selected = set(enabled or [primary_schema])
+        self._selected.add(primary_schema)
+        self._rows: Dict[str, AgyToggleRow] = {}
+
+        hint = QLabel("勾选需要同时启用的输入方案；打字时按 Ctrl+` 或 F4 即可随时切换。")
+        hint.setWordWrap(True)
+        hint.setStyleSheet(
+            f'color: {pal["ink_muted"]}; font-family: "{ui_font}", "Microsoft YaHei UI"; '
+            f'font-size: 11.5px; background: transparent;'
+        )
+        self._outer.addWidget(hint)
+
+        for sid, label in SCHEMAS:
+            title = f"{label}（当前主方案）" if sid == primary_schema else label
+            row = AgyToggleRow("layers", title, sid in self._selected, lambda v, s=sid: self._on_toggle(s, v))
+            row.apply_style(pal, ui_font)
+            self._rows[sid] = row
+            self._outer.addWidget(row)
+
+        foot = QHBoxLayout()
+        foot.addStretch()
+        cancel_btn = QPushButton("取消")
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cancel_btn.setStyleSheet(self._btn_qss(False))
+        cancel_btn.clicked.connect(self.reject)
+        save_btn = QPushButton("保存并部署")
+        save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        save_btn.setStyleSheet(self._btn_qss(True))
+        save_btn.clicked.connect(self.accept)
+        foot.addWidget(cancel_btn)
+        foot.addWidget(save_btn)
+        self._outer.addLayout(foot)
+
+    def _on_toggle(self, sid: str, checked: bool) -> None:
+        if sid == self._primary and not checked:
+            self._rows[sid].set_checked(True)
+            return
+        if checked:
+            self._selected.add(sid)
+        else:
+            self._selected.discard(sid)
+
+    def result_schemas(self) -> List[str]:
+        ordered = [self._primary]
+        for sid, _ in SCHEMAS:
+            if sid in self._selected and sid not in ordered:
+                ordered.append(sid)
+        return ordered
+
+
+class AppWhitelistDialog(_XuanjinSubDialog):
+    """游戏与软件自动英文白名单弹窗（写入 weasel.custom.yaml app_options，切到对应程序自动英文防卡输入法）."""
+
+    def __init__(self, parent: QWidget, apps: List[str], dn: str, pal: Dict, ui_font: str) -> None:
+        super().__init__(parent, "游戏与软件自动英文白名单", "settings", dn, pal, ui_font, width=440)
+        self._apps: List[str] = []
+        for a in apps or []:
+            s = str(a).strip().lower()
+            if s and s not in self._apps:
+                self._apps.append(s)
+
+        hint = QLabel("加入白名单的程序（如游戏、终端、编辑器）切换到前台时，小狼毫会自动切回英文状态，避免打字或按快捷键卡中文。")
+        hint.setWordWrap(True)
+        hint.setStyleSheet(
+            f'color: {pal["ink_muted"]}; font-family: "{ui_font}", "Microsoft YaHei UI"; '
+            f'font-size: 11.5px; background: transparent;'
+        )
+        self._outer.addWidget(hint)
+
+        add_row = QHBoxLayout()
+        add_row.setSpacing(6)
+        self._inp = QLineEdit()
+        self._inp.setPlaceholderText("输入进程名，如 league of legends.exe")
+        self._inp.setStyleSheet(self._input_qss())
+        self._inp.returnPressed.connect(self._add_from_input)
+        add_btn = QPushButton("添加")
+        add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_btn.setStyleSheet(self._btn_qss(True))
+        add_btn.clicked.connect(self._add_from_input)
+        add_row.addWidget(self._inp, 1)
+        add_row.addWidget(add_btn)
+        self._outer.addLayout(add_row)
+
+        quick_row = QHBoxLayout()
+        quick_row.setSpacing(6)
+        for preset_exe in ("cmd.exe", "powershell.exe", "windowsterminal.exe", "code.exe"):
+            pb = QPushButton(f"+ {preset_exe.replace('.exe', '')}")
+            pb.setCursor(Qt.CursorShape.PointingHandCursor)
+            pb.setStyleSheet(self._btn_qss(False))
+            pb.clicked.connect(lambda checked=False, e=preset_exe: self._add_exe(e))
+            quick_row.addWidget(pb)
+        scan_btn = QPushButton("扫描运行中")
+        scan_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        scan_btn.setStyleSheet(self._btn_qss(False))
+        scan_btn.clicked.connect(self._scan_running)
+        quick_row.addWidget(scan_btn)
+        self._outer.addLayout(quick_row)
+
+        self._scan_box = QWidget()
+        self._scan_box.setVisible(False)
+        self._scan_lay = QVBoxLayout(self._scan_box)
+        self._scan_lay.setContentsMargins(0, 2, 0, 2)
+        self._scan_lay.setSpacing(4)
+        self._outer.addWidget(self._scan_box)
+
+        self._scroll = SmoothScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFixedHeight(200)
+        self._scroll.setStyleSheet(self._scroll_qss())
+        self._list_body = QWidget()
+        self._list_body.setObjectName("subListBody")
+        self._list_lay = QVBoxLayout(self._list_body)
+        self._list_lay.setContentsMargins(0, 2, 4, 2)
+        self._list_lay.setSpacing(6)
+        self._scroll.setWidget(self._list_body)
+        self._outer.addWidget(self._scroll)
+
+        foot = QHBoxLayout()
+        self._cnt_lbl = QLabel("")
+        self._cnt_lbl.setStyleSheet(
+            f'color: {pal["ink_muted"]}; font-family: "{ui_font}", "Microsoft YaHei UI"; '
+            f'font-size: 11px; background: transparent;'
+        )
+        foot.addWidget(self._cnt_lbl)
+        foot.addStretch()
+        cancel_btn = QPushButton("取消")
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cancel_btn.setStyleSheet(self._btn_qss(False))
+        cancel_btn.clicked.connect(self.reject)
+        save_btn = QPushButton("保存并部署")
+        save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        save_btn.setStyleSheet(self._btn_qss(True))
+        save_btn.clicked.connect(self.accept)
+        foot.addWidget(cancel_btn)
+        foot.addWidget(save_btn)
+        self._outer.addLayout(foot)
+
+        self._rebuild_list()
+
+    def _add_from_input(self) -> None:
+        raw = self._inp.text().strip()
+        if raw:
+            self._add_exe(raw)
+            self._inp.clear()
+
+    def _add_exe(self, name: str) -> None:
+        exe = name.strip().lower()
+        if not exe:
+            return
+        if not exe.endswith(".exe"):
+            exe += ".exe"
+        if exe not in self._apps:
+            self._apps.append(exe)
+            self._rebuild_list()
+
+    def _remove_exe(self, exe: str) -> None:
+        self._apps = [x for x in self._apps if x != exe]
+        self._rebuild_list()
+
+    def _scan_running(self) -> None:
+        while self._scan_lay.count():
+            item = self._scan_lay.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        running = [e for e in _list_running_user_exes() if e not in self._apps][:12]
+        if not running:
+            lbl = QLabel("未发现可添加的新运行程序")
+            lbl.setStyleSheet(f'color: {self._pal["ink_muted"]}; font-size: 11px; background: transparent;')
+            self._scan_lay.addWidget(lbl)
+        else:
+            lbl = QLabel("点击下方当前运行程序即可加入白名单：")
+            lbl.setStyleSheet(f'color: {self._pal["gold"]}; font-size: 11px; background: transparent;')
+            self._scan_lay.addWidget(lbl)
+            grid = QGridLayout()
+            grid.setSpacing(4)
+            for idx, exe in enumerate(running):
+                b = QPushButton(f"+ {exe}")
+                b.setCursor(Qt.CursorShape.PointingHandCursor)
+                b.setStyleSheet(self._btn_qss(False))
+                b.clicked.connect(lambda checked=False, e=exe, btn=b: (self._add_exe(e), btn.setEnabled(False)))
+                grid.addWidget(b, idx // 3, idx % 3)
+            wrap = QWidget()
+            wrap.setLayout(grid)
+            self._scan_lay.addWidget(wrap)
+        self._scan_box.setVisible(True)
+        self.adjustSize()
+
+    def _rebuild_list(self) -> None:
+        while self._list_lay.count():
+            item = self._list_lay.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        p = self._pal
+        if not self._apps:
+            empty = QLabel("当前白名单为空，可在上方输入进程名或点击“扫描运行中”添加")
+            empty.setWordWrap(True)
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty.setStyleSheet(f'color: {p["ink_muted"]}; font-size: 11.5px; padding: 28px 8px; background: transparent;')
+            self._list_lay.addWidget(empty)
+        else:
+            for exe in self._apps:
+                row_w = QWidget()
+                row_w.setStyleSheet(
+                    f'background: {p["surface"]}; border: 1px solid {p["line_soft"]}; border-radius: 8px;'
+                )
+                rl = QHBoxLayout(row_w)
+                rl.setContentsMargins(10, 5, 8, 5)
+                lbl = QLabel(exe)
+                lbl.setStyleSheet(
+                    f'color: {p["ink"]}; border: none; background: transparent; '
+                    f'font-family: "{self._ui_font}", "Microsoft YaHei UI"; font-size: 12px;'
+                )
+                del_b = QPushButton("移除")
+                del_b.setCursor(Qt.CursorShape.PointingHandCursor)
+                del_b.setStyleSheet(
+                    f'QPushButton {{ background: transparent; color: {p["seal"]}; border: none; font-size: 11.5px; padding: 2px 6px; }}'
+                    f'QPushButton:hover {{ text-decoration: underline; }}'
+                )
+                del_b.clicked.connect(lambda checked=False, e=exe: self._remove_exe(e))
+                rl.addWidget(lbl, 1)
+                rl.addWidget(del_b)
+                self._list_lay.addWidget(row_w)
+        self._list_lay.addStretch()
+        self._cnt_lbl.setText(f"共 {len(self._apps)} 项自动英文规则")
+
+    def result_apps(self) -> List[str]:
+        return list(self._apps)
+
+
+class CustomPhraseDialog(_XuanjinSubDialog):
+    """快捷短语可视化管理弹窗（直接增删改 custom_phrase.txt，保存后自动部署生效）."""
+
+    def __init__(self, parent: QWidget, dn: str, pal: Dict, ui_font: str) -> None:
+        super().__init__(parent, "快捷短语可视化管理", "edit", dn, pal, ui_font, width=460)
+        self._headers, self._entries = _parse_custom_phrases(CUSTOM_PHRASE)
+        self._saved = False
+
+        add_row = QHBoxLayout()
+        add_row.setSpacing(6)
+        self._code_inp = QLineEdit()
+        self._code_inp.setPlaceholderText("编码（如 yx）")
+        self._code_inp.setFixedWidth(98)
+        self._code_inp.setStyleSheet(self._input_qss())
+        self._text_inp = QLineEdit()
+        self._text_inp.setPlaceholderText("短语内容（如常用邮箱、地址、口头禅）")
+        self._text_inp.setStyleSheet(self._input_qss())
+        self._weight_inp = QLineEdit()
+        self._weight_inp.setPlaceholderText("权重")
+        self._weight_inp.setFixedWidth(54)
+        self._weight_inp.setStyleSheet(self._input_qss())
+        add_btn = QPushButton("添加")
+        add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_btn.setStyleSheet(self._btn_qss(True))
+        add_btn.clicked.connect(self._add_entry)
+        self._text_inp.returnPressed.connect(self._add_entry)
+        add_row.addWidget(self._code_inp)
+        add_row.addWidget(self._text_inp, 1)
+        add_row.addWidget(self._weight_inp)
+        add_row.addWidget(add_btn)
+        self._outer.addLayout(add_row)
+
+        self._search_inp = QLineEdit()
+        self._search_inp.setPlaceholderText("筛选已有编码或短语...")
+        self._search_inp.setStyleSheet(self._input_qss())
+        self._search_inp.textChanged.connect(self._rebuild_list)
+        self._outer.addWidget(self._search_inp)
+
+        self._scroll = SmoothScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFixedHeight(240)
+        self._scroll.setStyleSheet(self._scroll_qss())
+        self._list_body = QWidget()
+        self._list_body.setObjectName("subListBody")
+        self._list_lay = QVBoxLayout(self._list_body)
+        self._list_lay.setContentsMargins(0, 2, 4, 2)
+        self._list_lay.setSpacing(5)
+        self._scroll.setWidget(self._list_body)
+        self._outer.addWidget(self._scroll)
+
+        foot = QHBoxLayout()
+        raw_btn = QPushButton("用文本打开")
+        raw_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        raw_btn.setStyleSheet(self._btn_qss(False))
+        raw_btn.clicked.connect(lambda: os.startfile(str(CUSTOM_PHRASE)) if CUSTOM_PHRASE.exists() else None)
+        foot.addWidget(raw_btn)
+        self._cnt_lbl = QLabel("")
+        self._cnt_lbl.setStyleSheet(f'color: {pal["ink_muted"]}; font-size: 11px; background: transparent;')
+        foot.addWidget(self._cnt_lbl)
+        foot.addStretch()
+        cancel_btn = QPushButton("取消")
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cancel_btn.setStyleSheet(self._btn_qss(False))
+        cancel_btn.clicked.connect(self.reject)
+        save_btn = QPushButton("保存并部署")
+        save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        save_btn.setStyleSheet(self._btn_qss(True))
+        save_btn.clicked.connect(self._save_and_close)
+        foot.addWidget(cancel_btn)
+        foot.addWidget(save_btn)
+        self._outer.addLayout(foot)
+
+        self._rebuild_list()
+
+    def _add_entry(self) -> None:
+        code = self._code_inp.text().strip()
+        text = self._text_inp.text().strip()
+        weight = self._weight_inp.text().strip()
+        if not code or not text:
+            return
+        self._entries.insert(0, (text, code, weight))
+        self._code_inp.clear()
+        self._text_inp.clear()
+        self._weight_inp.clear()
+        self._rebuild_list()
+
+    def _delete_entry(self, idx: int) -> None:
+        if 0 <= idx < len(self._entries):
+            self._entries.pop(idx)
+            self._rebuild_list()
+
+    def _rebuild_list(self) -> None:
+        while self._list_lay.count():
+            item = self._list_lay.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        q = self._search_inp.text().strip().lower()
+        p = self._pal
+        shown = 0
+        for idx, (text, code, weight) in enumerate(self._entries):
+            if q and (q not in text.lower()) and (q not in code.lower()):
+                continue
+            shown += 1
+            row_w = QWidget()
+            row_w.setStyleSheet(
+                f'background: {p["surface"]}; border: 1px solid {p["line_soft"]}; border-radius: 8px;'
+            )
+            rl = QHBoxLayout(row_w)
+            rl.setContentsMargins(9, 5, 8, 5)
+            rl.setSpacing(8)
+            c_lbl = QLabel(code)
+            c_lbl.setFixedWidth(74)
+            c_lbl.setStyleSheet(
+                f'color: {p["gold"]}; border: none; background: transparent; '
+                f'font-family: "Consolas", "{self._ui_font}"; font-size: 11.5px; font-weight: 700;'
+            )
+            t_lbl = QLabel(text)
+            t_lbl.setStyleSheet(
+                f'color: {p["ink"]}; border: none; background: transparent; '
+                f'font-family: "{self._ui_font}", "Microsoft YaHei UI"; font-size: 12px;'
+            )
+            rl.addWidget(c_lbl)
+            rl.addWidget(t_lbl, 1)
+            if weight:
+                w_lbl = QLabel(f"#{weight}")
+                w_lbl.setStyleSheet(f'color: {p["ink_muted"]}; border: none; background: transparent; font-size: 11px;')
+                rl.addWidget(w_lbl)
+            del_b = QPushButton("删除")
+            del_b.setCursor(Qt.CursorShape.PointingHandCursor)
+            del_b.setStyleSheet(
+                f'QPushButton {{ background: transparent; color: {p["seal"]}; border: none; font-size: 11.5px; padding: 2px 5px; }}'
+                f'QPushButton:hover {{ text-decoration: underline; }}'
+            )
+            del_b.clicked.connect(lambda checked=False, i=idx: self._delete_entry(i))
+            rl.addWidget(del_b)
+            self._list_lay.addWidget(row_w)
+        self._list_lay.addStretch()
+        self._cnt_lbl.setText(f"共 {len(self._entries)} 条（显示 {shown} 条）")
+
+    def _save_and_close(self) -> None:
+        _save_custom_phrases(CUSTOM_PHRASE, self._headers, self._entries)
+        self._saved = True
+        self.accept()
+
+
 class RimeHubWindow(QWidget):
     deploy_finished = Signal(bool, str)
 
@@ -1891,9 +2536,17 @@ class RimeHubWindow(QWidget):
             bl, "layers", "输入方案", SCHEMAS, self.state["schema"],
             lambda v: self._set_state("schema", v),
         )
+        self.multi_schema_btn = AgyActionButton("layers", "多方案共存管理", self._open_schema_manager)
+        self._action_btns.append(self.multi_schema_btn)
+        bl.addWidget(self.multi_schema_btn)
+
         self.shift_dd = self._add_dropdown_row(
             bl, "settings", "Shift 键", SHIFT_MODES, self.state["shift_action"],
             lambda v: self._set_state("shift_action", v),
+        )
+        self.caps_dd = self._add_dropdown_row(
+            bl, "settings", "Caps 键", CAPS_MODES, self.state.get("caps_action", "clear"),
+            lambda v: self._set_state("caps_action", v),
         )
 
         self._add_segmented_row(
@@ -1923,6 +2576,17 @@ class RimeHubWindow(QWidget):
         )
         self._toggles.append(self.emoji_toggle)
         bl.addWidget(self.emoji_toggle)
+
+        self.user_dict_toggle = AgyToggleRow(
+            "cat_book", "自动造词与词频记忆", bool(self.state.get("enable_user_dict", True)),
+            lambda v: self._set_state("enable_user_dict", v),
+        )
+        self._toggles.append(self.user_dict_toggle)
+        bl.addWidget(self.user_dict_toggle)
+
+        self.app_wl_btn = AgyActionButton("settings", "游戏与软件自动英文白名单", self._open_app_whitelist)
+        self._action_btns.append(self.app_wl_btn)
+        bl.addWidget(self.app_wl_btn)
 
         # ── 分区三：软键盘与语音 ──
         self._add_divider(bl)
@@ -1988,15 +2652,24 @@ class RimeHubWindow(QWidget):
         self._toggles.append(self.topmost_toggle)
         bl.addWidget(self.topmost_toggle)
 
+        self.tray_ico_toggle = AgyToggleRow(
+            "dock", "显示小狼毫托盘图标", bool(self.state.get("display_tray_icon", False)),
+            lambda v: self._set_state("display_tray_icon", v),
+        )
+        self._toggles.append(self.tray_ico_toggle)
+        bl.addWidget(self.tray_ico_toggle)
+
         grid = QGridLayout()
         grid.setSpacing(8)
         actions = [
             ("soft_keyboard", "素玄软键盘", open_touch_keyboard),
-            ("edit", "编辑快捷短语", lambda: os.startfile(str(CUSTOM_PHRASE))),
+            ("edit", "快捷短语管理", self._open_custom_phrases),
             ("cat_book", "用户词典管理", lambda: run_weasel_cmd_async("/dict")),
             ("refresh", "用户资料同步", lambda: run_weasel_cmd_async("/sync")),
             ("restart", "重启算法服务", restart_weasel_server),
             ("folder", "打开 DIY 目录", lambda: os.startfile(str(RIME_DIR))),
+            ("settings", "安装修复向导", open_weasel_setup),
+            ("sliders", "查看运行日志", open_weasel_logs),
         ]
         for idx, (ico, label, fn) in enumerate(actions):
             btn = AgyActionButton(ico, label, fn)
@@ -2102,6 +2775,31 @@ class RimeHubWindow(QWidget):
         dlg = VoiceSettingsDialog(self, provider, self.dn, PALETTES[self.dn], self.ui_font)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.foot_lbl.setText("已保存语音识别自定义参数，立即生效")
+
+    def _open_schema_manager(self) -> None:
+        primary = str(self.state.get("schema", "rime_ice"))
+        enabled = list(self.state.get("enabled_schemas") or [primary])
+        dlg = SchemaManagerDialog(self, primary, enabled, self.dn, PALETTES[self.dn], self.ui_font)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            new_list = dlg.result_schemas()
+            self.state["enabled_schemas"] = new_list
+            self.foot_lbl.setText(f"已更新多方案共存（共 {len(new_list)} 个方案），正在静默部署...")
+            self._deploy_timer.start(120)
+
+    def _open_app_whitelist(self) -> None:
+        apps = list(self.state.get("ascii_apps") or [])
+        dlg = AppWhitelistDialog(self, apps, self.dn, PALETTES[self.dn], self.ui_font)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            new_apps = dlg.result_apps()
+            self.state["ascii_apps"] = new_apps
+            self.foot_lbl.setText(f"已更新自动英文白名单（共 {len(new_apps)} 项），正在静默部署...")
+            self._deploy_timer.start(120)
+
+    def _open_custom_phrases(self) -> None:
+        dlg = CustomPhraseDialog(self, self.dn, PALETTES[self.dn], self.ui_font)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.foot_lbl.setText("已保存快捷短语，正在静默部署生效...")
+            self._deploy_timer.start(120)
 
     def _on_topmost_toggle(self, val: bool) -> None:
         self.state["always_on_top"] = val

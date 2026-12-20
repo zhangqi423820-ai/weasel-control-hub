@@ -1688,8 +1688,8 @@ def _get_visible_kb_rect_qt() -> Optional[QRectF]:
 
 
 def _get_caret_or_anchor_pos(
-    hud_w: int = 134,
-    hud_h: int = 26,
+    hud_w: int = 38,
+    hud_h: int = 14,
     bar_owner: Optional[QWidget] = None,
 ) -> Tuple[QPoint, str]:
     """三级防乱飘锚定策略：
@@ -1738,9 +1738,15 @@ def _get_caret_or_anchor_pos(
         if rc is not None:
             l, t, w, h = rc
             anchor_phys_x = l + max(2.0, w)
-            anchor_phys_y = t + h * 0.5
+            anchor_phys_y = t
             qpt = _phys_to_qt_point(anchor_phys_x, anchor_phys_y)
-            return QPoint(qpt.x() + 10, int(qpt.y() - hud_h * 0.5)), "caret"
+            nx = qpt.x() + 4
+            ny = int(qpt.y() - hud_h + 2)
+            scr = QApplication.screenAt(qpt) or QApplication.primaryScreen()
+            if scr and ny < scr.availableGeometry().top() + 4:
+                dpr = max(1.0, float(scr.devicePixelRatio()))
+                ny = int(qpt.y() + max(14, int(round(h / dpr))) + 2)
+            return QPoint(nx, ny), "caret"
 
     # ── 第二优先级：软键盘正上方居中 ──
     kb_rect = _get_visible_kb_rect_qt()
@@ -1802,7 +1808,7 @@ class VoiceCaretHud(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.setFixedSize(54, 22)
+        self.setFixedSize(38, 14)
 
         self._anim_timer = QTimer(self)
         self._anim_timer.setInterval(28)
@@ -1990,12 +1996,12 @@ class VoiceCaretHud(QWidget):
         t_sec = self._tick * 0.028
 
         if wave_active:
-            # 已完成：同源 9 柱数据流脉冲（沿 9 根细密竖柱自左向右逐柱点亮拔高并柔光回落，与前两阶段视觉基因完全统一）
+            # 已完成：同源 9 柱数据流脉冲（超窄 38x14 精炼比例）
             wp = self._commit_wave
             p.setPen(Qt.PenStyle.NoPen)
             n = 9
-            bar_w = 1.6
-            gap = 2.1
+            bar_w = 1.2
+            gap = 1.5
             total_w = n * bar_w + (n - 1) * gap
             start_x = (w - total_w) * 0.5
             pulse_pos = -1.4 + wp * (n + 2.8)
@@ -2006,12 +2012,12 @@ class VoiceCaretHud(QWidget):
                     energy = math.exp(-(delta * delta) / 1.15)
                 else:
                     energy = math.exp(-(delta * delta) / 3.4)
-                bh = 3.2 + energy * 10.2 * tail_fade
+                bh = 2.2 + energy * 6.4 * tail_fade
                 bx = start_x + i * (bar_w + gap)
                 if energy > 0.72:
                     p.setBrush(gold_bright)
                     p.drawRoundedRect(QRectF(bx, cy - bh * 0.5, bar_w, bh), bar_w * 0.5, bar_w * 0.5)
-                    core_h = max(2.0, bh * 0.46)
+                    core_h = max(1.6, bh * 0.46)
                     p.setBrush(gold_core)
                     p.drawRoundedRect(QRectF(bx, cy - core_h * 0.5, bar_w, core_h), bar_w * 0.5, bar_w * 0.5)
                 elif energy > 0.35:
@@ -2024,11 +2030,11 @@ class VoiceCaretHud(QWidget):
                     p.setBrush(gold_dim)
                     p.drawRoundedRect(QRectF(bx, cy - bh * 0.5, bar_w, bh), bar_w * 0.5, bar_w * 0.5)
         elif is_recog:
-            # 方案 B 识别中：9 根细密高频解码柱 + 流金游标高速扫频锁相重组（强转码感、零文字）
+            # 识别中：9 根超细高频解码柱 + 流金游标扫频
             p.setPen(Qt.PenStyle.NoPen)
             n = 9
-            bar_w = 1.6
-            gap = 2.1
+            bar_w = 1.2
+            gap = 1.5
             total_w = n * bar_w + (n - 1) * gap
             start_x = (w - total_w) * 0.5
             head_pos = (math.sin(t_sec * 5.6) * 0.5 + 0.5) * (n - 1)
@@ -2036,7 +2042,7 @@ class VoiceCaretHud(QWidget):
                 dist = abs(i - head_pos)
                 focus = max(0.0, 1.0 - dist / 2.2)
                 jitter = 0.5 + 0.5 * math.sin(t_sec * 16.0 + i * 2.3)
-                bh = 3.2 + focus * 8.6 + (1.0 - focus) * jitter * 3.8
+                bh = 2.2 + focus * 5.2 + (1.0 - focus) * jitter * 2.4
                 bx = start_x + i * (bar_w + gap)
                 if focus > 0.45:
                     p.setBrush(gold_bright)
@@ -2046,17 +2052,18 @@ class VoiceCaretHud(QWidget):
                     p.setBrush(gold_dim)
                 p.drawRoundedRect(QRectF(bx, cy - bh * 0.5, bar_w, bh), bar_w * 0.5, bar_w * 0.5)
         else:
-            # 聆听中：保留居中 5 根随人声音量实时跳动的流金声纹竖条（零文字）
+            # 聆听中：居中 5 根迷你流金声纹竖条
             bar_c = QColor(gold_main)
             bar_c.setAlpha(235 if self._phase == "speaking" else 175)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(bar_c)
-            spacing = 5.4
-            start_x = cx - spacing * 2.0 - 1.0
+            spacing = 4.2
+            bar_w = 1.6
+            start_x = cx - spacing * 2.0 - bar_w * 0.5
             for i, h_norm in enumerate(self._bars):
-                bh = max(3.0, 12.0 * h_norm)
+                bh = max(2.2, 7.6 * h_norm)
                 bx = start_x + i * spacing
-                p.drawRoundedRect(QRectF(bx, cy - bh * 0.5, 2.1, bh), 1.05, 1.05)
+                p.drawRoundedRect(QRectF(bx, cy - bh * 0.5, bar_w, bh), bar_w * 0.5, bar_w * 0.5)
 
 
 class VoiceToastPopup(QWidget):
