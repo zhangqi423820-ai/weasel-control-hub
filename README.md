@@ -61,6 +61,22 @@ pip install -r requirements.txt
 程序默认自动识别 Windows 注册表中的小狼毫安装目录与 `%APPDATA%\Rime` 用户配置目录。如需手动指定，可设置环境变量：
 - `RIME_USER_DIR`：指定自定义 Rime 用户配置目录
 
+### 6. 本地 MCP 服务接入（可选）
+本项目内置零额外依赖的标准 stdio MCP 服务端（`rime_mcp.py`），可接入支持 MCP 的 AI 客户端，直接读取与调整外观样式、输入开关、快捷短语、自动英文白名单、语音热词、语音接口与网络代理策略，或触发重新部署与排查脱敏后的语音错误日志（绝不读取或暴露明文 API Key）：
+
+```json
+{
+  "mcpServers": {
+    "weasel-control-hub": {
+      "command": "python",
+      "args": ["你的本地目录/weasel-control-hub/rime_mcp.py"]
+    }
+  }
+}
+```
+
+> 若你的小狼毫中枢实际运行目录与本仓库目录不同，请将 `args` 路径指向实际运行目录中的 `rime_mcp.py`。
+
 ## 致谢与上游项目
 
 本项目为独立外挂式配套工具，基于以下优秀开源项目的生态运行，特此致谢：

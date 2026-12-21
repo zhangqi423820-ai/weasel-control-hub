@@ -1470,54 +1470,57 @@ def _draw_micro_glow_pill(
     pulse: float = 0.0,
     hover_progress: float = 0.0,
 ) -> None:
-    """无框纯柔光开关光效（日/夜双态独立精调）：彻底去掉矩形边框与底框，仅以自然消散的径向微光表达激活态。"""
+    """无框纯柔光开关光效（日/夜双态独立精调）：零边框、零底块，仅以放大后的自然消散径向微光表达悬停与激活态。"""
     is_day = (dn == "day")
-    g_core = QColor("#C6932E" if is_day else "#F0D185")
+    g_core = QColor("#C6932E" if is_day else "#F2D488")
     t_pulse = max(0.0, min(1.0, float(pulse)))
+    cx, cy = rect.center().x(), rect.center().y()
 
+    p.save()
     if active:
-        cx, cy = rect.center().x(), rect.center().y()
-        grad_r = min(rect.width(), rect.height()) * 0.62
+        grad_r = min(rect.width(), rect.height()) * 0.88
         grad = QRadialGradient(cx, cy, grad_r)
-        # 中心轻盈泛金，平滑消散到 0（绝对无边框、无硬轮廓）
+        # 中心饱满泛金，向外平滑消散到 0（绝对无边框、无底块、无硬轮廓）
         c0 = QColor(g_core)
-        c0.setAlpha(int((56 if is_day else 52) + 22 * t_pulse + (12 if hovered else 0)))
+        c0.setAlpha(int((112 if is_day else 124) + 28 * t_pulse + (18 if hovered else 0)))
         c1 = QColor(g_core)
-        c1.setAlpha(int((24 if is_day else 22) + 10 * t_pulse))
+        c1.setAlpha(int((50 if is_day else 56) + 16 * t_pulse))
         c2 = QColor(g_core)
         c2.setAlpha(0)
         grad.setColorAt(0.0, c0)
-        grad.setColorAt(0.55, c1)
+        grad.setColorAt(0.50, c1)
         grad.setColorAt(1.0, c2)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(grad)
         p.drawEllipse(QPointF(cx, cy), grad_r, grad_r)
     elif pressed or hovered:
-        cx, cy = rect.center().x(), rect.center().y()
-        grad_r = min(rect.width(), rect.height()) * 0.56
+        grad_r = min(rect.width(), rect.height()) * 0.78
         grad = QRadialGradient(cx, cy, grad_r)
         c0 = QColor(g_core)
-        c0.setAlpha(int((42 if pressed else 26) if is_day else (38 if pressed else 24)))
+        c0.setAlpha(int((96 if pressed else 68) if is_day else (106 if pressed else 74)))
         c1 = QColor(g_core)
-        c1.setAlpha(0)
+        c1.setAlpha(int((36 if pressed else 24) if is_day else (40 if pressed else 28)))
+        c2 = QColor(g_core)
+        c2.setAlpha(0)
         grad.setColorAt(0.0, c0)
-        grad.setColorAt(1.0, c1)
+        grad.setColorAt(0.52, c1)
+        grad.setColorAt(1.0, c2)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(grad)
         p.drawEllipse(QPointF(cx, cy), grad_r, grad_r)
 
-    # 悬停触发等待期间（0.7s）用轻柔圆形微光环指示进度，触发后即消散
+    # 悬停触发等待期间（0.7s）用轻柔圆形微光弧指示进度，触发后即消散
     hp = max(0.0, min(1.0, float(hover_progress)))
     if hp > 0.02:
-        cx, cy = rect.center().x(), rect.center().y()
         ring_r = min(rect.width(), rect.height()) * 0.48
         arc_rect = QRectF(cx - ring_r, cy - ring_r, ring_r * 2.0, ring_r * 2.0)
-        arc_c = QColor("#B9892C" if is_day else "#F2DAA0")
-        arc_c.setAlpha(int(95 + 100 * hp))
-        pen = QPen(arc_c, 1.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        arc_c = QColor("#B9892C" if is_day else "#F5DF9F")
+        arc_c.setAlpha(int(135 + 90 * hp))
+        pen = QPen(arc_c, 1.25, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.setPen(pen)
         p.drawArc(arc_rect, 90 * 16, int(-hp * 360 * 16))
+    p.restore()
 
 
 class _SvgActionBtn(QWidget):
@@ -4124,16 +4127,17 @@ class XuanjinFloatingBar(QWidget):
         cx = card_rect.center().x() + (-0.5 if side == "left" else 0.5)
         cy = card_rect.center().y()
         brand_col = tk.get("icon_brand", tk["icon"])
+        idle_btn_col = tk["icon"]
         hover_col = tk["icon_hover"]
-        g_soft_ico = "#8B6016" if is_day else "#F2DAA0"
+        g_soft_ico = "#7A4F0A" if is_day else "#FFF0BD"
         g_bright = QColor("#B9892C" if is_day else "#E8C97E")
         g_main = QColor("#9E7229" if is_day else "#DFB970")
 
-        # 悬停延伸时绘制上下两个快捷开关（上：语音输入，下：软键盘）及细腻分隔线（统一微光 + 悬停接触进度）
+        # 悬停延伸时绘制上下两个快捷开关（上：语音输入，下：软键盘）及细腻分隔线（统一鎏金双编码 + 悬停接触进度）
         if t > 0.04:
             item_alpha = max(0.0, min(1.0, (t - 0.12) / 0.78))
             offset_y = 14.0 + (SIDE_BTN_OFFSET_Y - 14.0) * t
-            btn_s = 22.0
+            btn_s = 23.0
             ico_s = 14.5
 
             p.save()
@@ -4142,43 +4146,37 @@ class XuanjinFloatingBar(QWidget):
 
             # 细腻分段刻线（上/下）
             div_c = QColor(tk["border"])
-            div_c.setAlpha(int(62 if is_day else 50))
-            p.setPen(QPen(div_c, 0.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            div_c.setAlpha(int(72 if is_day else 60))
+            p.setPen(QPen(div_c, 0.85, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             p.drawLine(QPointF(cx - 6.5, cy - 17.5 * t), QPointF(cx + 6.5, cy - 17.5 * t))
             p.drawLine(QPointF(cx - 6.5, cy + 17.5 * t), QPointF(cx + 6.5, cy + 17.5 * t))
 
-            # 上方按钮：语音输入（微光态 + 悬停进度弧，去实心底块与角点）
+            # 上方按钮：语音输入（无框纯径向微光 + 悬停进度弧）
             v_cy = cy - offset_y
             v_rect = QRectF(cx - btn_s * 0.5, v_cy - btn_s * 0.5, btn_s, btn_s)
             v_hov = (self._side_hover_zone == "voice")
             v_hp = self._side_hover_progress if self._side_hover_armed_zone == "voice" else 0.0
             _draw_micro_glow_pill(p, v_rect, radius=6.5, dn=self._dn, active=voice_on, hovered=v_hov, pulse=v_pulse, hover_progress=v_hp)
-            v_ico_col = g_soft_ico if voice_on else (hover_col if v_hov else brand_col)
+            v_ico_col = g_soft_ico if voice_on else (hover_col if v_hov else idle_btn_col)
             v_ico_name = "voice_wave" if voice_on else "voice_mic"
             draw_rime_svg(p, v_ico_name, QRectF(cx - ico_s * 0.5, v_cy - ico_s * 0.5, ico_s, ico_s), v_ico_col)
 
-            # 下方按钮：软键盘（微光态 + 悬停进度弧，去实心底块与角点）
+            # 下方按钮：软键盘（无框纯径向微光 + 悬停进度弧）
             k_cy = cy + offset_y
             k_rect = QRectF(cx - btn_s * 0.5, k_cy - btn_s * 0.5, btn_s, btn_s)
             k_hov = (self._side_hover_zone == "kb")
             k_hp = self._side_hover_progress if self._side_hover_armed_zone == "kb" else 0.0
             _draw_micro_glow_pill(p, k_rect, radius=6.5, dn=self._dn, active=kb_on, hovered=k_hov, pulse=0.0, hover_progress=k_hp)
-            k_ico_col = g_soft_ico if kb_on else (hover_col if k_hov else brand_col)
+            k_ico_col = g_soft_ico if kb_on else (hover_col if k_hov else idle_btn_col)
             draw_rime_svg(p, "soft_keyboard", QRectF(cx - ico_s * 0.5, k_cy - ico_s * 0.5, ico_s, ico_s), k_ico_col)
 
             p.restore()
 
-        # 中央徽标：悬停logo区域时轻微高亮提示可展开完整悬浮条
+        # 中央徽标：悬停logo区域时以同源无框微光提示可展开完整悬浮条
         logo_hov = (t > 0.35 and self._side_hover_zone == "logo")
         icon_col = hover_col if (logo_hov or voice_on or (self._hovered and t <= 0.35)) else brand_col
         if logo_hov:
-            p.save()
-            l_bg = QColor(tk["border"])
-            l_bg.setAlpha(28 if is_day else 24)
-            p.setBrush(l_bg)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.drawRoundedRect(QRectF(cx - 11.0, cy - 11.5, 22.0, 23.0), 6.0, 6.0)
-            p.restore()
+            _draw_micro_glow_pill(p, QRectF(cx - 11.5, cy - 11.5, 23.0, 23.0), radius=6.5, dn=self._dn, active=False, hovered=True)
         s = 17.5
         draw_rime_svg(p, "wolf_seal_vert", QRectF(cx - s / 2.0, cy - s / 2.0, s, s), icon_col)
 
