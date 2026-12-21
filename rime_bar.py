@@ -1537,66 +1537,68 @@ def draw_mcp_connected_aura(
     dn: str,
     tick: int,
 ) -> None:
-    """素玄·翠玉金灰融合柔光：无旋转弧线、无孤立圆点，双色云雾自然交融轻缓呼吸。"""
+    """素玄·翠玉暖金融合柔光：清晰翠绿玉光与暖金自然交融（无灰雾、无转圈弧线、无孤立圆点）。"""
     is_day = (dn == "day")
-    # 约 3.6 秒舒缓呼吸周期（80ms/帧）
-    breath = 0.5 + 0.5 * math.sin(tick * 0.14)
+    # 约 3.2 秒舒缓呼吸周期（80ms/帧）
+    breath = 0.5 + 0.5 * math.sin(tick * 0.155)
 
-    # 低饱和克制配色：松烟翠玉 + 暖金灰（融入素玄体系，不刺眼不孤立）
-    jade = QColor("#3E8574" if is_day else "#58A896")
-    gold_ash = QColor("#A6936C" if is_day else "#C8B892")
-    soft_mist = QColor("#6E9987" if is_day else "#8AB8A8")
+    # 清晰翡翠翠玉 + 纯净暖金（去除低饱和灰调，交融处呈现温润黄玉质感）
+    jade = QColor("#12A872" if is_day else "#18C98A")
+    jade_mid = QColor("#2AC28C" if is_day else "#36E2A4")
+    gold = QColor("#CC9B32" if is_day else "#E8C058")
 
     p.save()
     p.setPen(Qt.PenStyle.NoPen)
 
-    # 1. 底层宽域玉雾（柔和铺开，零硬边，向外完全透明消散）
-    r_outer = icon_size * (0.98 + 0.08 * breath)
+    # 1. 底层宽域翠玉柔光（向外平滑消散，零硬边）
+    r_outer = icon_size * (1.04 + 0.08 * breath)
     g_outer = QRadialGradient(cx, cy, r_outer)
     o0 = QColor(jade)
-    o0.setAlpha(int((56 if is_day else 82) + (28 if is_day else 38) * breath))
-    o1 = QColor(soft_mist)
-    o1.setAlpha(int((32 if is_day else 46) + (18 if is_day else 24) * breath))
-    o2 = QColor(gold_ash)
-    o2.setAlpha(int((14 if is_day else 20) + (8 if is_day else 10) * breath))
+    o0.setAlpha(int((82 if is_day else 108) + (28 if is_day else 34) * breath))
+    o1 = QColor(jade_mid)
+    o1.setAlpha(int((48 if is_day else 62) + (16 if is_day else 20) * breath))
+    o2 = QColor(gold)
+    o2.setAlpha(int((20 if is_day else 26) + (8 if is_day else 10) * breath))
     o3 = QColor(jade)
     o3.setAlpha(0)
     g_outer.setColorAt(0.0, o0)
-    g_outer.setColorAt(0.38, o1)
-    g_outer.setColorAt(0.70, o2)
+    g_outer.setColorAt(0.42, o1)
+    g_outer.setColorAt(0.74, o2)
     g_outer.setColorAt(1.0, o3)
     p.setBrush(g_outer)
     p.drawEllipse(QPointF(cx, cy), r_outer, r_outer)
 
-    # 2. 内层金灰柔晕（轻微偏左上，与翠玉错位交融出温润层次感）
-    r_ash = icon_size * (0.68 + 0.05 * breath)
-    g_ash = QRadialGradient(cx - icon_size * 0.10, cy - icon_size * 0.08, r_ash)
-    a0 = QColor(gold_ash)
-    a0.setAlpha(int((64 if is_day else 86) + (22 if is_day else 30) * breath))
-    a1 = QColor(gold_ash)
-    a1.setAlpha(int((24 if is_day else 34) + (10 if is_day else 14) * breath))
-    a2 = QColor(gold_ash)
+    # 2. 内层暖金柔晕（轻微偏左上，与翠玉无缝融合）
+    r_gold = icon_size * (0.66 + 0.05 * breath)
+    gx, gy = cx - icon_size * 0.12, cy - icon_size * 0.10
+    g_gold = QRadialGradient(gx, gy, r_gold)
+    a0 = QColor(gold)
+    a0.setAlpha(int((66 if is_day else 82) + (18 if is_day else 24) * breath))
+    a1 = QColor(gold)
+    a1.setAlpha(int((26 if is_day else 34) + (8 if is_day else 10) * breath))
+    a2 = QColor(gold)
     a2.setAlpha(0)
-    g_ash.setColorAt(0.0, a0)
-    g_ash.setColorAt(0.55, a1)
-    g_ash.setColorAt(1.0, a2)
-    p.setBrush(g_ash)
-    p.drawEllipse(QPointF(cx - icon_size * 0.10, cy - icon_size * 0.08), r_ash, r_ash)
+    g_gold.setColorAt(0.0, a0)
+    g_gold.setColorAt(0.52, a1)
+    g_gold.setColorAt(1.0, a2)
+    p.setBrush(g_gold)
+    p.drawEllipse(QPointF(gx, gy), r_gold, r_gold)
 
-    # 3. 内层翠玉透晕（轻微偏右下，与金灰无缝叠融，绝不割裂）
-    r_jade = icon_size * (0.62 + 0.05 * breath)
-    g_jade = QRadialGradient(cx + icon_size * 0.11, cy + icon_size * 0.09, r_jade)
+    # 3. 内层翡翠透晕（轻微偏右下，与暖金叠融出温润玉色层次）
+    r_jade = icon_size * (0.68 + 0.05 * breath)
+    jx, jy = cx + icon_size * 0.11, cy + icon_size * 0.08
+    g_jade = QRadialGradient(jx, jy, r_jade)
     j0 = QColor(jade)
-    j0.setAlpha(int((54 if is_day else 78) + (26 if is_day else 34) * breath))
-    j1 = QColor(soft_mist)
-    j1.setAlpha(int((18 if is_day else 28) + (10 if is_day else 14) * breath))
+    j0.setAlpha(int((78 if is_day else 104) + (24 if is_day else 32) * breath))
+    j1 = QColor(jade_mid)
+    j1.setAlpha(int((34 if is_day else 46) + (12 if is_day else 16) * breath))
     j2 = QColor(jade)
     j2.setAlpha(0)
     g_jade.setColorAt(0.0, j0)
-    g_jade.setColorAt(0.58, j1)
+    g_jade.setColorAt(0.54, j1)
     g_jade.setColorAt(1.0, j2)
     p.setBrush(g_jade)
-    p.drawEllipse(QPointF(cx + icon_size * 0.11, cy + icon_size * 0.09), r_jade, r_jade)
+    p.drawEllipse(QPointF(jx, jy), r_jade, r_jade)
     p.restore()
 
 
@@ -3320,7 +3322,7 @@ class XuanjinFloatingBar(QWidget):
         tk = THEME_TOKENS[self._dn]
         if self._mcp_connected:
             is_day = (self._dn == "day")
-            self._logo_handle.set_color("#5C6F62" if is_day else "#DCE4D4")
+            self._logo_handle.set_color("#8C6718" if is_day else "#E8D396")
             self._logo_handle.set_mcp_state(True, self._dn, self._mcp_tick)
             names = [str(s.get("client_name") or "MCP 客户端") for s in self._mcp_sessions]
             label = names[0] if len(names) == 1 else f"{len(names)} 个客户端"
@@ -4373,7 +4375,7 @@ class XuanjinFloatingBar(QWidget):
         logo_hov = (t > 0.35 and self._side_hover_zone == "logo")
         mcp_on = bool(self._mcp_connected)
         if mcp_on:
-            icon_col = "#5C6F62" if is_day else "#DCE4D4"
+            icon_col = "#8C6718" if is_day else "#E8D396"
         else:
             icon_col = hover_col if (logo_hov or voice_on or (self._hovered and t <= 0.35)) else brand_col
         if logo_hov:
@@ -4450,7 +4452,7 @@ class XuanjinFloatingBar(QWidget):
         mcp_on = bool(self._mcp_connected)
         is_day = (self._dn == "day")
         if mcp_on:
-            icon_col = "#5C6F62" if is_day else "#DCE4D4"
+            icon_col = "#8C6718" if is_day else "#E8D396"
         else:
             icon_col = tk["icon_hover"] if (self._hovered or voice_on) else tk.get("icon_brand", tk["icon"])
         s = 19.0
