@@ -10,12 +10,16 @@
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import io
 import json
 import os
 import re
+import socket
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -33,6 +37,75 @@ SERVER_VERSION = "1.0.0"
 PROTOCOL_VERSION = "2024-11-05"
 
 _SENSITIVE_KEY_RE = re.compile(r"\b(?:sk|key|token|bearer)[-_]?[A-Za-z0-9]{12,}\b", re.IGNORECASE)
+
+MCP_SESSIONS_DIR = BASE_DIR / "mcp_sessions"
+_SESSION_PID = os.getpid()
+_SESSION_FILE = MCP_SESSIONS_DIR / f"pid_{_SESSION_PID}.json"
+_SESSION_LOCK = threading.Lock()
+_SESSION_STOP = threading.Event()
+_SESSION_STATE: Dict[str, Any] = {
+    "pid": _SESSION_PID,
+    "client_name": "等待握手",
+    "client_version": "",
+    "connected_at": 0.0,
+    "last_heartbeat": 0.0,
+    "tool_calls": 0,
+    "last_tool": "",
+    "last_call_at": 0.0,
+}
+
+
+def _notify_mcp_udp() -> None:
+    """非阻塞通知悬浮条与控制中枢立刻刷新 MCP 连接状态。"""
+    for port in (47891, 47893):
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setblocking(False)
+            sock.sendto(b"mcp_changed", ("127.0.0.1", port))
+            sock.close()
+        except Exception:
+            pass
+
+
+def _write_session_heartbeat(notify: bool = False) -> None:
+    with _SESSION_LOCK:
+        try:
+            MCP_SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+            _SESSION_STATE["last_heartbeat"] = time.time()
+            tmp = MCP_SESSIONS_DIR / f".pid_{_SESSION_PID}.tmp"
+            tmp.write_text(json.dumps(_SESSION_STATE, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, _SESSION_FILE)
+        except Exception:
+            return
+    if notify:
+        _notify_mcp_udp()
+
+
+def _remove_session_heartbeat() -> None:
+    _SESSION_STOP.set()
+    with _SESSION_LOCK:
+        try:
+            if _SESSION_FILE.exists():
+                _SESSION_FILE.unlink()
+        except Exception:
+            pass
+    _notify_mcp_udp()
+
+
+def _start_session_heartbeat() -> None:
+    now = time.time()
+    with _SESSION_LOCK:
+        _SESSION_STATE["connected_at"] = now
+        _SESSION_STATE["last_heartbeat"] = now
+    _write_session_heartbeat(notify=True)
+    atexit.register(_remove_session_heartbeat)
+
+    def _loop() -> None:
+        while not _SESSION_STOP.wait(4.0):
+            _write_session_heartbeat(notify=False)
+
+    t = threading.Thread(target=_loop, name="mcp_heartbeat", daemon=True)
+    t.start()
 
 
 def _sanitize_text(text: str) -> str:
@@ -771,6 +844,13 @@ def _handle_request(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
     if method == "initialize":
         client_ver = str(params.get("protocolVersion") or PROTOCOL_VERSION)
+        cinfo = params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else {}
+        cname = str(cinfo.get("name") or "").strip() or "MCP 客户端"
+        cver = str(cinfo.get("version") or "").strip()
+        with _SESSION_LOCK:
+            _SESSION_STATE["client_name"] = _sanitize_text(cname)[:48]
+            _SESSION_STATE["client_version"] = _sanitize_text(cver)[:24]
+        _write_session_heartbeat(notify=True)
         return {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -798,6 +878,11 @@ def _handle_request(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                 "error": {"code": -32601, "message": f"未知工具: {tool_name}"},
             }
         try:
+            with _SESSION_LOCK:
+                _SESSION_STATE["tool_calls"] = int(_SESSION_STATE.get("tool_calls", 0)) + 1
+                _SESSION_STATE["last_tool"] = tool_name
+                _SESSION_STATE["last_call_at"] = time.time()
+            _write_session_heartbeat(notify=True)
             with contextlib.redirect_stdout(sys.stderr):
                 data = handler(arguments if isinstance(arguments, dict) else {})
             text = json.dumps(data, ensure_ascii=False, indent=2)
@@ -830,19 +915,23 @@ def _handle_request(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 
 def main() -> None:
+    _start_session_heartbeat()
     transport = _StdioTransport()
-    while True:
-        try:
-            req = transport.read_message()
-        except Exception as exc:
-            sys.stderr.write(f"[rime_mcp] parse error: {exc}\n")
-            sys.stderr.flush()
-            continue
-        if req is None:
-            break
-        resp = _handle_request(req)
-        if resp is not None:
-            transport.write_message(resp)
+    try:
+        while True:
+            try:
+                req = transport.read_message()
+            except Exception as exc:
+                sys.stderr.write(f"[rime_mcp] parse error: {exc}\n")
+                sys.stderr.flush()
+                continue
+            if req is None:
+                break
+            resp = _handle_request(req)
+            if resp is not None:
+                transport.write_message(resp)
+    finally:
+        _remove_session_heartbeat()
 
 
 if __name__ == "__main__":

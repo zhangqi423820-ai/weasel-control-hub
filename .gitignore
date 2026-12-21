@@ -4,6 +4,7 @@
 voice_secrets.json
 hub_state.json
 bar_state.json
+mcp_sessions/
 _verify_*.png
 .vscode/
 .idea/

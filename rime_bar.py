@@ -287,6 +287,7 @@ HUB_VBS = RIME_DIR / "启动小狼毫中枢.vbs"
 HUB_SCRIPT = RIME_DIR / "rime_hub.py"
 KB_SIGNAL_FILE = RIME_DIR / ".open_kb_signal"
 KB_WEB_SCRIPT = RIME_DIR / "rime_kb_web.py"
+MCP_SESSIONS_DIR = RIME_DIR / "mcp_sessions"
 PYTHONW_EXE = Path(sys.executable).with_name("pythonw.exe")
 BAR_SYNC_PORT = 47891
 KB_UDP_PORT = 47892
@@ -333,8 +334,62 @@ def _send_kb_udp(msg: str) -> None:
 _k32_safe = ctypes.WinDLL("kernel32", use_last_error=True)
 _k32_safe.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
 _k32_safe.OpenMutexW.restype = wintypes.HANDLE
+_k32_safe.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+_k32_safe.OpenProcess.restype = wintypes.HANDLE
+_k32_safe.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+_k32_safe.GetExitCodeProcess.restype = wintypes.BOOL
 _k32_safe.CloseHandle.argtypes = [wintypes.HANDLE]
 _k32_safe.CloseHandle.restype = wintypes.BOOL
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        # PROCESS_QUERY_LIMITED_INFORMATION = 0x1000, STILL_ACTIVE = 259
+        h = _k32_safe.OpenProcess(0x1000, False, int(pid))
+        if not h:
+            return ctypes.get_last_error() == 5
+        try:
+            code = wintypes.DWORD(0)
+            if _k32_safe.GetExitCodeProcess(h, ctypes.byref(code)):
+                return code.value == 259
+            return False
+        finally:
+            _k32_safe.CloseHandle(h)
+    except Exception:
+        return False
+
+
+def read_mcp_live_sessions(max_stale_sec: float = 18.0) -> List[Dict]:
+    """读取活跃的 MCP 会话心跳（校验 PID 存活与心跳鲜度，自动清理僵尸文件）。"""
+    if not MCP_SESSIONS_DIR.exists():
+        return []
+    now = time.time()
+    alive: List[Dict] = []
+    try:
+        files = list(MCP_SESSIONS_DIR.glob("pid_*.json"))
+    except Exception:
+        return []
+    for f in files:
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+            pid = int(data.get("pid", 0))
+            hb = float(data.get("last_heartbeat", 0.0))
+            if (now - hb) > max_stale_sec or not _is_pid_alive(pid):
+                try:
+                    f.unlink()
+                except Exception:
+                    pass
+                continue
+            alive.append(data)
+        except Exception:
+            try:
+                f.unlink()
+            except Exception:
+                pass
+    alive.sort(key=lambda d: float(d.get("connected_at", 0.0)))
+    return alive
 
 
 def _is_named_mutex_alive(name: str) -> bool:
@@ -1443,20 +1498,123 @@ class XuanjinSoftKeyboard(QWidget):
 
 
 class _SvgMiniWidget(QWidget):
-    def __init__(self, svg_name: str, size: int = 18, parent: Optional[QWidget] = None) -> None:
+    def __init__(self, svg_name: str, size: int = 18, parent: Optional[QWidget] = None, icon_draw_size: Optional[float] = None) -> None:
         super().__init__(parent)
         self._svg_name = svg_name
         self._color = "#E6CD96"
+        self._icon_draw_size = float(icon_draw_size) if icon_draw_size is not None else None
+        self._mcp_connected = False
+        self._mcp_dn = "night"
+        self._mcp_tick = 0
         self.setFixedSize(size, size)
 
     def set_color(self, color: str) -> None:
         self._color = color
         self.update()
 
+    def set_mcp_state(self, connected: bool, dn: str, tick: int = 0) -> None:
+        self._mcp_connected = bool(connected)
+        self._mcp_dn = dn
+        self._mcp_tick = int(tick)
+        self.update()
+
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        draw_rime_svg(p, self._svg_name, QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0), self._color)
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+        draw_s = self._icon_draw_size if self._icon_draw_size is not None else (self.width() - 1.0)
+        if self._mcp_connected:
+            draw_mcp_connected_aura(p, cx, cy, draw_s, self._mcp_dn, self._mcp_tick)
+        rect = QRectF(cx - draw_s / 2.0, cy - draw_s / 2.0, draw_s, draw_s)
+        draw_rime_svg(p, self._svg_name, rect, self._color)
+        if self._mcp_connected:
+            draw_mcp_connected_badge(p, cx, cy, draw_s, self._mcp_dn, self._mcp_tick)
+
+
+def draw_mcp_connected_aura(
+    p: QPainter,
+    cx: float,
+    cy: float,
+    icon_size: float,
+    dn: str,
+    tick: int,
+) -> None:
+    """素玄·玉金 MCP 连接态柔光底层：无硬边径向玉晕 + 极细流光双弧星轨。"""
+    is_day = (dn == "day")
+    jade = QColor("#2F866E" if is_day else "#5CC4A6")
+    gold = QColor("#B58F44" if is_day else "#F2DAA0")
+    breath = 0.5 + 0.5 * math.sin(tick * 0.085)
+
+    p.save()
+    # 1. 柔和消散的玉金径向微光（无硬边、无水波纹）
+    halo_r = icon_size * 0.78
+    grad = QRadialGradient(cx, cy, halo_r)
+    c0 = QColor(jade)
+    c0.setAlpha(int((54 if is_day else 74) + 24 * breath))
+    c1 = QColor(gold)
+    c1.setAlpha(int((24 if is_day else 34) + 12 * breath))
+    c2 = QColor(jade)
+    c2.setAlpha(0)
+    grad.setColorAt(0.0, c0)
+    grad.setColorAt(0.55, c1)
+    grad.setColorAt(1.0, c2)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(grad)
+    p.drawEllipse(QPointF(cx, cy), halo_r, halo_r)
+
+    # 2. 极细双弧流光星轨（缓慢旋转，与快节奏语音律动明确区分）
+    arc_r = icon_size * 0.59
+    arc_rect = QRectF(cx - arc_r, cy - arc_r, arc_r * 2.0, arc_r * 2.0)
+    base_deg = (tick * 2.2) % 360.0
+
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    jade_arc = QColor(jade)
+    jade_arc.setAlpha(int((156 if is_day else 176) + 38 * breath))
+    p.setPen(QPen(jade_arc, 0.95, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    p.drawArc(arc_rect, int(base_deg * 16), int(98 * 16))
+
+    gold_arc = QColor(gold)
+    gold_arc.setAlpha(int((165 if is_day else 160) + 34 * breath))
+    p.setPen(QPen(gold_arc, 0.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    p.drawArc(arc_rect, int((base_deg + 180.0) * 16), int(78 * 16))
+    p.restore()
+
+
+def draw_mcp_connected_badge(
+    p: QPainter,
+    cx: float,
+    cy: float,
+    icon_size: float,
+    dn: str,
+    tick: int,
+) -> None:
+    """素玄·翠玉 MCP 在线微珠：余光一眼识别已连接。"""
+    is_day = (dn == "day")
+    jade = QColor("#2F866E" if is_day else "#5CC4A6")
+    jade_hi = QColor("#74CEB2" if is_day else "#A4F0D6")
+    breath = 0.5 + 0.5 * math.sin(tick * 0.11)
+    dx = cx + icon_size * 0.44
+    dy = cy - icon_size * 0.40
+
+    p.save()
+    p.setPen(Qt.PenStyle.NoPen)
+    outer = QColor(jade)
+    outer.setAlpha(int((58 if is_day else 72) + 46 * breath))
+    p.setBrush(outer)
+    p.drawEllipse(QPointF(dx, dy), 3.3 + 0.55 * breath, 3.3 + 0.55 * breath)
+
+    # 微小深/浅描边衬托主珠，确保在任何图标笔触或底色上都锐利清楚
+    ring_c = QColor("#FDF7EF" if is_day else "#11151B")
+    ring_c.setAlpha(215)
+    p.setBrush(ring_c)
+    p.drawEllipse(QPointF(dx, dy), 2.15, 2.15)
+
+    p.setBrush(jade)
+    p.drawEllipse(QPointF(dx, dy), 1.55, 1.55)
+
+    p.setBrush(jade_hi)
+    p.drawEllipse(QPointF(dx - 0.35, dy - 0.35), 0.55, 0.55)
+    p.restore()
 
 
 def _draw_micro_glow_pill(
@@ -2928,6 +3086,13 @@ class XuanjinFloatingBar(QWidget):
         self._dock_voice_timer.setInterval(65)
         self._dock_voice_timer.timeout.connect(self._step_dock_voice_anim)
 
+        self._mcp_connected: bool = False
+        self._mcp_sessions: List[Dict] = []
+        self._mcp_tick: int = 0
+        self._mcp_anim_timer = QTimer(self)
+        self._mcp_anim_timer.setInterval(80)
+        self._mcp_anim_timer.timeout.connect(self._step_mcp_anim)
+
         self._voice_hud = VoiceCaretHud(self._dn, bar_owner=self)
         self._voice_toast = VoiceToastPopup(self._dn, owner=self)
         self._elev_popup: Optional[ElevationConfirmPopup] = None
@@ -2962,7 +3127,7 @@ class XuanjinFloatingBar(QWidget):
             app_inst.aboutToQuit.connect(self._shutdown_ime_watcher)
         QTimer.singleShot(180, self._poll_real_lang_state)
 
-        self._logo_handle = _SvgMiniWidget("wolf_brush", 16, self._bar_inner)
+        self._logo_handle = _SvgMiniWidget("wolf_brush", 26, self._bar_inner, icon_draw_size=15.5)
         self._logo_handle.setToolTip("按住任意位置拖动（拖至上/左/右边缘自动贴边）")
         self._logo_handle.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._logo_wrap = QWidget(self._bar_inner)
@@ -3049,6 +3214,12 @@ class XuanjinFloatingBar(QWidget):
         self._sys_theme_timer.timeout.connect(self._poll_windows_theme)
         self._sys_theme_timer.start()
 
+        self._mcp_poll_timer = QTimer(self)
+        self._mcp_poll_timer.setInterval(2500)
+        self._mcp_poll_timer.timeout.connect(self._refresh_mcp_state)
+        self._mcp_poll_timer.start()
+        QTimer.singleShot(120, self._refresh_mcp_state)
+
     def _poll_windows_theme(self) -> None:
         if self._appearance_mode != "follow":
             return
@@ -3083,6 +3254,8 @@ class XuanjinFloatingBar(QWidget):
                             self._apply_theme_all()
             elif msg == "open_kb":
                 self.show_keyboard()
+            elif msg == "mcp_changed":
+                self._refresh_mcp_state()
             elif msg == "lang_toggle":
                 self._toggle_lang()
             elif msg in ("kb_state:1", "kb_state:0"):
@@ -3133,9 +3306,50 @@ class XuanjinFloatingBar(QWidget):
                     exe = str(PYTHONW_EXE if PYTHONW_EXE.exists() else sys.executable)
                     subprocess.Popen([exe, str(hub_py), "--sync-theme"], cwd=str(RIME_DIR), close_fds=True)
 
+    def _refresh_mcp_state(self) -> None:
+        sessions = read_mcp_live_sessions()
+        connected = bool(sessions)
+        self._mcp_sessions = sessions
+        changed = (connected != self._mcp_connected)
+        self._mcp_connected = connected
+        if connected:
+            if not self._mcp_anim_timer.isActive():
+                self._mcp_anim_timer.start()
+        else:
+            if self._mcp_anim_timer.isActive():
+                self._mcp_anim_timer.stop()
+            self._mcp_tick = 0
+        self._sync_logo_mcp_visuals()
+        if changed:
+            self.update()
+
+    def _step_mcp_anim(self) -> None:
+        if not self._mcp_connected:
+            self._mcp_anim_timer.stop()
+            return
+        self._mcp_tick += 1
+        if self._is_docked:
+            self.update()
+        else:
+            self._logo_handle.set_mcp_state(True, self._dn, self._mcp_tick)
+
+    def _sync_logo_mcp_visuals(self) -> None:
+        tk = THEME_TOKENS[self._dn]
+        if self._mcp_connected:
+            is_day = (self._dn == "day")
+            self._logo_handle.set_color("#8C6214" if is_day else "#F6E2AC")
+            self._logo_handle.set_mcp_state(True, self._dn, self._mcp_tick)
+            names = [str(s.get("client_name") or "MCP 客户端") for s in self._mcp_sessions]
+            label = names[0] if len(names) == 1 else f"{len(names)} 个客户端"
+            self.setToolTip(f"MCP 已接入（{label}）· 按住任意位置拖动（拖至上/左/右边缘自动贴边）")
+        else:
+            self._logo_handle.set_color(tk.get("icon_brand", tk["icon"]))
+            self._logo_handle.set_mcp_state(False, self._dn, 0)
+            self.setToolTip("")
+
     def _apply_theme_all(self) -> None:
         tk = THEME_TOKENS[self._dn]
-        self._logo_handle.set_color(tk.get("icon_brand", tk["icon"]))
+        self._sync_logo_mcp_visuals()
         for btn in (self._btn_lang, self._btn_punct, self._btn_voice, self._btn_kb, self._btn_hub):
             btn.set_theme(self._dn)
         self._voice_hud.set_theme(self._dn)
@@ -4172,13 +4386,21 @@ class XuanjinFloatingBar(QWidget):
 
             p.restore()
 
-        # 中央徽标：悬停logo区域时以同源无框微光提示可展开完整悬浮条
+        # 中央徽标：悬停logo区域时以同源无框微光提示可展开完整悬浮条；MCP 连接时呈现玉金星轨与翠玉微珠
         logo_hov = (t > 0.35 and self._side_hover_zone == "logo")
-        icon_col = hover_col if (logo_hov or voice_on or (self._hovered and t <= 0.35)) else brand_col
+        mcp_on = bool(self._mcp_connected)
+        if mcp_on:
+            icon_col = "#8C6214" if is_day else "#F6E2AC"
+        else:
+            icon_col = hover_col if (logo_hov or voice_on or (self._hovered and t <= 0.35)) else brand_col
         if logo_hov:
             _draw_micro_glow_pill(p, QRectF(cx - 11.5, cy - 11.5, 23.0, 23.0), radius=6.5, dn=self._dn, active=False, hovered=True)
         s = 17.5
+        if mcp_on:
+            draw_mcp_connected_aura(p, cx, cy, s, self._dn, self._mcp_tick)
         draw_rime_svg(p, "wolf_seal_vert", QRectF(cx - s / 2.0, cy - s / 2.0, s, s), icon_col)
+        if mcp_on:
+            draw_mcp_connected_badge(p, cx, cy, s, self._dn, self._mcp_tick)
 
         # 静止态（未悬停延伸）：语音开启时仅保留柔和微光点与轻量迷你声纹，不刺眼
         # 完整条与靠边展开态均保持完全一致的无框柔光效果
@@ -4244,14 +4466,22 @@ class XuanjinFloatingBar(QWidget):
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawPath(stroke_path)
 
-        icon_col = tk["icon_hover"] if (self._hovered or voice_on) else tk.get("icon_brand", tk["icon"])
+        mcp_on = bool(self._mcp_connected)
+        is_day = (self._dn == "day")
+        if mcp_on:
+            icon_col = "#8C6214" if is_day else "#F6E2AC"
+        else:
+            icon_col = tk["icon_hover"] if (self._hovered or voice_on) else tk.get("icon_brand", tk["icon"])
         s = 19.0
         if voice_on:
-            is_day = (self._dn == "day")
             g_bright = QColor("#C79232" if is_day else "#FAE3A8")
             icx = card_rect.center().x() - 9.0
             icy = card_rect.center().y()
+            if mcp_on:
+                draw_mcp_connected_aura(p, icx, icy, s * 0.90, self._dn, self._mcp_tick)
             draw_rime_svg(p, "wolf_brush", QRectF(icx - s / 2.0, icy - s / 2.0, s, s), icon_col)
+            if mcp_on:
+                draw_mcp_connected_badge(p, icx, icy, s * 0.90, self._dn, self._mcp_tick)
             lvl = max(0.18, self._dock_voice_level)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(g_bright)
@@ -4261,7 +4491,13 @@ class XuanjinFloatingBar(QWidget):
                 bx = card_rect.center().x() + 5.0 + idx * 3.8
                 p.drawRoundedRect(QRectF(bx, icy - bh * 0.5, 1.9, bh), 0.95, 0.95)
         else:
-            draw_rime_svg(p, "wolf_brush", QRectF(card_rect.center().x() - s / 2.0, card_rect.center().y() - s / 2.0, s, s), icon_col)
+            icx = card_rect.center().x()
+            icy = card_rect.center().y()
+            if mcp_on:
+                draw_mcp_connected_aura(p, icx, icy, s * 0.90, self._dn, self._mcp_tick)
+            draw_rime_svg(p, "wolf_brush", QRectF(icx - s / 2.0, icy - s / 2.0, s, s), icon_col)
+            if mcp_on:
+                draw_mcp_connected_badge(p, icx, icy, s * 0.90, self._dn, self._mcp_tick)
 
 
 def _install_crash_guard(tag: str) -> None:

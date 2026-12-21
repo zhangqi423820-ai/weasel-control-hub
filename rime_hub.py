@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import winreg
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -27,6 +28,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSlider,
@@ -116,6 +118,10 @@ PALETTES = {
         "gold_hi": "#D4B36A",
         "gold_dim": "#DFCFA9",
         "seal": "#B8342A",
+        "jade": "#2F866E",
+        "jade_hi": "#46A388",
+        "jade_bg": "rgba(47, 134, 110, 0.10)",
+        "jade_bd": "rgba(47, 134, 110, 0.42)",
         "paper": "#FDF7EF",
         "surface": "rgba(255, 253, 249, 232)",
         "surface_alt": "rgba(246, 239, 226, 224)",
@@ -134,6 +140,10 @@ PALETTES = {
         "gold_hi": "#F2DAA0",
         "gold_dim": "#5A4D33",
         "seal": "#E05A4D",
+        "jade": "#5CC4A6",
+        "jade_hi": "#8EE0C6",
+        "jade_bg": "rgba(92, 196, 166, 0.12)",
+        "jade_bd": "rgba(92, 196, 166, 0.44)",
         "paper": "#11151B",
         "surface": "rgba(23, 28, 36, 232)",
         "surface_alt": "rgba(28, 34, 44, 224)",
@@ -215,6 +225,252 @@ DEFAULT_STATE = {
 
 BAR_SYNC_PORT = 47891
 HUB_UDP_PORT = 47893
+MCP_SESSIONS_DIR = RIME_DIR / "mcp_sessions"
+MCP_SERVER_KEY = "weasel-control-hub"
+
+MCP_TOOL_SUMMARIES: List[Tuple[str, str]] = [
+    ("get_hub_status", "查看中枢当前外观、输入开关、语音引擎、热词与代理状态"),
+    ("update_rime_settings", "调整日夜主题、皮肤、字体字号、每页词数、方案、软键盘参数并部署"),
+    ("list_custom_phrases", "浏览或搜索快捷短语（custom_phrase.txt）"),
+    ("upsert_custom_phrase", "新增或修改快捷短语并自动部署"),
+    ("delete_custom_phrase", "按编码或内容删除快捷短语"),
+    ("manage_ascii_apps", "管理自动切换英文的应用白名单"),
+    ("update_voice_hotwords", "查看或增删语音识别自定义热词"),
+    ("configure_voice_asr", "切换语音引擎、识别模式、网络代理策略与断句阈值"),
+    ("test_voice_connection", "用静音片段实测当前语音接口连通性"),
+    ("deploy_or_restart_weasel", "触发重新部署、重启算法服务或用户资料同步"),
+    ("get_voice_logs", "读取脱敏后的最近语音错误日志"),
+]
+
+_k32_mcp = ctypes.WinDLL("kernel32", use_last_error=True)
+_k32_mcp.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+_k32_mcp.OpenProcess.restype = wintypes.HANDLE
+_k32_mcp.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+_k32_mcp.GetExitCodeProcess.restype = wintypes.BOOL
+_k32_mcp.CloseHandle.argtypes = [wintypes.HANDLE]
+_k32_mcp.CloseHandle.restype = wintypes.BOOL
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        h = _k32_mcp.OpenProcess(0x1000, False, int(pid))
+        if not h:
+            return ctypes.get_last_error() == 5
+        try:
+            code = wintypes.DWORD(0)
+            if _k32_mcp.GetExitCodeProcess(h, ctypes.byref(code)):
+                return code.value == 259
+            return False
+        finally:
+            _k32_mcp.CloseHandle(h)
+    except Exception:
+        return False
+
+
+def read_mcp_live_sessions(max_stale_sec: float = 18.0) -> List[Dict]:
+    if not MCP_SESSIONS_DIR.exists():
+        return []
+    now = time.time()
+    alive: List[Dict] = []
+    try:
+        files = list(MCP_SESSIONS_DIR.glob("pid_*.json"))
+    except Exception:
+        return []
+    for f in files:
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+            pid = int(data.get("pid", 0))
+            hb = float(data.get("last_heartbeat", 0.0))
+            if (now - hb) > max_stale_sec or not _is_pid_alive(pid):
+                try:
+                    f.unlink()
+                except Exception:
+                    pass
+                continue
+            alive.append(data)
+        except Exception:
+            try:
+                f.unlink()
+            except Exception:
+                pass
+    alive.sort(key=lambda d: float(d.get("connected_at", 0.0)))
+    return alive
+
+
+def _detect_python_console_exe() -> str:
+    cur = Path(sys.executable)
+    if cur.name.lower() == "pythonw.exe":
+        cand = cur.with_name("python.exe")
+        if cand.exists():
+            return str(cand)
+    return str(cur)
+
+
+def _build_mcp_server_entry() -> Dict:
+    return {
+        "command": _detect_python_console_exe(),
+        "args": [str(RIME_DIR / "rime_mcp.py")],
+        "env": {"PYTHONUTF8": "1"},
+    }
+
+
+def _build_mcp_snippet_json() -> str:
+    return json.dumps({"mcpServers": {MCP_SERVER_KEY: _build_mcp_server_entry()}}, ensure_ascii=False, indent=2)
+
+
+def _build_mcp_ai_prompt() -> str:
+    entry = _build_mcp_server_entry()
+    return (
+        f"请帮我把本地小狼毫控制中枢 MCP（名称 {MCP_SERVER_KEY}）接入你的 MCP 配置中，"
+        f"使用 stdio 模式，不要改动我原有的其他 MCP 服务。具体参数：\n"
+        f"- command：{entry['command']}\n"
+        f"- args：[{json.dumps(entry['args'][0], ensure_ascii=False)}]\n"
+        f"- env：{{\"PYTHONUTF8\": \"1\"}}\n"
+        f"接入前请先备份原配置文件，写完后告诉我如何刷新生效。"
+    )
+
+
+def _detect_mcp_clients() -> List[Dict]:
+    home = Path.home()
+    appdata = Path(os.environ.get("APPDATA") or str(home / "AppData" / "Roaming"))
+    specs = [
+        ("antigravity", "Antigravity", home / ".gemini" / "config" / "mcp_config.json", home / ".gemini"),
+        ("claude", "Claude Desktop", appdata / "Claude" / "claude_desktop_config.json", appdata / "Claude"),
+        ("cursor", "Cursor", home / ".cursor" / "mcp.json", home / ".cursor"),
+        ("windsurf", "Windsurf", home / ".codeium" / "windsurf" / "mcp_config.json", home / ".codeium" / "windsurf"),
+    ]
+    expected_script = str((RIME_DIR / "rime_mcp.py").resolve()).lower()
+    results: List[Dict] = []
+    for cid, name, cfg_path, root_dir in specs:
+        root_exists = root_dir.exists()
+        file_exists = cfg_path.exists()
+        status = "missing"
+        if root_exists or file_exists:
+            status = "unconfigured"
+            if file_exists:
+                try:
+                    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    servers = raw.get("mcpServers") if isinstance(raw, dict) else None
+                    entry = servers.get(MCP_SERVER_KEY) if isinstance(servers, dict) else None
+                    if isinstance(entry, dict):
+                        args = entry.get("args") or []
+                        cur_arg = str(args[0]).strip().lower() if args else ""
+                        if cur_arg and Path(cur_arg).resolve().as_posix().lower() == Path(expected_script).resolve().as_posix().lower():
+                            status = "configured"
+                        else:
+                            status = "outdated"
+                except Exception:
+                    status = "invalid_json"
+        results.append({
+            "id": cid,
+            "name": name,
+            "config_path": cfg_path,
+            "root_dir": root_dir,
+            "root_exists": root_exists,
+            "file_exists": file_exists,
+            "status": status,
+        })
+    return results
+
+
+def _write_mcp_client_config(client: Dict, remove: bool = False) -> Tuple[bool, str]:
+    cfg_path: Path = client["config_path"]
+    name: str = client["name"]
+    try:
+        if cfg_path.exists():
+            raw_text = cfg_path.read_text(encoding="utf-8")
+            try:
+                data = json.loads(raw_text) if raw_text.strip() else {}
+            except Exception:
+                return False, f"{name} 的原配置文件格式有误，为避免损坏未做修改"
+            if not isinstance(data, dict):
+                return False, f"{name} 的原配置文件结构异常，未做修改"
+            bak_path = cfg_path.with_name(cfg_path.name + ".bak")
+            bak_path.write_bytes(cfg_path.read_bytes())
+        else:
+            if remove:
+                return True, f"{name} 尚未接入，无需移除"
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            data = {}
+
+        servers = data.get("mcpServers")
+        if not isinstance(servers, dict):
+            servers = {}
+            data["mcpServers"] = servers
+
+        if remove:
+            if MCP_SERVER_KEY not in servers:
+                return True, f"{name} 当前未包含 {MCP_SERVER_KEY}"
+            del servers[MCP_SERVER_KEY]
+        else:
+            servers[MCP_SERVER_KEY] = _build_mcp_server_entry()
+
+        tmp_path = cfg_path.with_name(cfg_path.name + ".tmp")
+        tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_path, cfg_path)
+        if remove:
+            return True, f"已从 {name} 移除（原配置已备份为 .bak）"
+        return True, f"已写入 {name} 配置（已自动备份 .bak），请刷新或重启 {name} 生效"
+    except Exception as exc:
+        return False, f"写入 {name} 失败：{exc}"
+
+
+def _get_mcp_overview() -> Dict:
+    live = read_mcp_live_sessions()
+    clients = _detect_mcp_clients()
+    configured = [c for c in clients if c["status"] == "configured"]
+    if live:
+        state = "connected"
+    elif configured:
+        state = "configured"
+    else:
+        state = "disconnected"
+    return {
+        "state": state,
+        "live_sessions": live,
+        "clients": clients,
+        "configured_clients": configured,
+    }
+
+
+def _run_mcp_self_test() -> Tuple[bool, str]:
+    script = RIME_DIR / "rime_mcp.py"
+    if not script.exists():
+        return False, "未找到同目录下的 rime_mcp.py 脚本"
+    py_exe = _detect_python_console_exe()
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    payload = "\n".join([
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "hub-selftest", "version": "1.0"}}}),
+        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+        json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
+    ]) + "\n"
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(
+            [py_exe, str(script)],
+            input=payload,
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            env=env,
+            timeout=12,
+            creationflags=creation_flags,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or "").strip().splitlines()
+            return False, f"接口启动异常：{err[-1] if err else f'退出码 {proc.returncode}'}"
+        lines = [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()]
+        tools = lines[-1].get("result", {}).get("tools", []) if lines else []
+        if not tools:
+            return False, "接口已启动，但未返回可用工具列表"
+        return True, f"自检通过 · 握手与心跳正常，共 {len(tools)} 项工具可用"
+    except subprocess.TimeoutExpired:
+        return False, "自检超时（12 秒），请检查 Python 环境"
+    except Exception as exc:
+        return False, f"自检失败：{exc}"
 
 
 def read_windows_system_theme() -> str:
@@ -2551,6 +2807,424 @@ class CustomPhraseDialog(_XuanjinSubDialog):
         self.accept()
 
 
+class McpStatusBanner(QWidget):
+    """中枢顶部 MCP 实时状态与傻瓜式接入助手入口横条（零边框嵌套、日夜双态精调）。"""
+
+    clicked = Signal()
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setFixedHeight(32)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._state = "disconnected"
+        self._label_text = "MCP 未接入 · 可让 AI 直接控制小狼毫"
+        self._btn_text = "MCP 接入助手"
+        self._pal = PALETTES["night"]
+        self._dn = "night"
+        self._ui_font = "LXGW WenKai"
+        self._hovered = False
+        self._pulse = 0.0
+
+    def set_overview(self, overview: Dict) -> None:
+        st = overview.get("state", "disconnected")
+        self._state = st
+        live = overview.get("live_sessions") or []
+        cfg = overview.get("configured_clients") or []
+        if st == "connected":
+            names = [str(s.get("client_name") or "MCP 客户端") for s in live]
+            cname = names[0] if len(names) == 1 else f"{len(names)} 个客户端"
+            self._label_text = f"MCP 已接入 · {cname}"
+            self._btn_text = "连接详情"
+        elif st == "configured":
+            cname = "、".join(c["name"] for c in cfg[:2])
+            self._label_text = f"已写入 {cname} · 重启客户端生效"
+            self._btn_text = "MCP 助手"
+        else:
+            self._label_text = "MCP 未接入 · 点击开启 AI 联动"
+            self._btn_text = "一键接入"
+        self.update()
+
+    def apply_style(self, pal: Dict, dn: str, ui_font: str) -> None:
+        self._pal = pal
+        self._dn = dn
+        self._ui_font = ui_font
+        self.update()
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.clicked.emit()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pal = self._pal
+        is_day = (self._dn == "day")
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 8.5, 8.5)
+
+        if self._state == "connected":
+            bg = QColor(47, 134, 110, 28 if not self._hovered else 42) if is_day else QColor(92, 196, 166, 28 if not self._hovered else 42)
+            bd = QColor(47, 134, 110, 128 if not self._hovered else 175) if is_day else QColor(92, 196, 166, 128 if not self._hovered else 178)
+            dot_c = QColor(pal["jade"])
+            txt_c = QColor(pal["jade"] if is_day else pal["jade_hi"])
+        elif self._state == "configured":
+            bg = QColor(181, 143, 68, 22 if not self._hovered else 36) if is_day else QColor(216, 186, 119, 22 if not self._hovered else 36)
+            bd = QColor(181, 143, 68, 108 if not self._hovered else 156) if is_day else QColor(216, 186, 119, 102 if not self._hovered else 155)
+            dot_c = QColor(pal["gold"])
+            txt_c = QColor(pal["ink_soft"])
+        else:
+            bg = QColor(255, 253, 249, 210 if not self._hovered else 235) if is_day else QColor(23, 28, 36, 210 if not self._hovered else 235)
+            bd = QColor(181, 143, 68, 86 if not self._hovered else 156) if is_day else QColor(216, 186, 119, 76 if not self._hovered else 148)
+            dot_c = QColor(pal["ink_muted"])
+            txt_c = QColor(pal["ink_soft"])
+
+        p.fillPath(path, bg)
+        p.setPen(QPen(bd, 0.95))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(path)
+
+        # 左侧指示微珠（已连接时带柔和玉晕）
+        dot_x, dot_y = 14.0, self.height() / 2.0
+        p.setPen(Qt.PenStyle.NoPen)
+        if self._state == "connected":
+            halo = QColor(dot_c)
+            halo.setAlpha(72)
+            p.setBrush(halo)
+            p.drawEllipse(QPointF(dot_x, dot_y), 5.6, 5.6)
+        p.setBrush(dot_c)
+        p.drawEllipse(QPointF(dot_x, dot_y), 3.0, 3.0)
+
+        # 左侧大白话状态文字
+        font = p.font()
+        font.setFamily(self._ui_font)
+        font.setPixelSize(11)
+        p.setFont(font)
+        p.setPen(txt_c)
+
+        btn_w = 78.0 if self._state == "disconnected" else 68.0
+        btn_h = 20.0
+        btn_rect = QRectF(self.width() - btn_w - 7.0, (self.height() - btn_h) / 2.0, btn_w, btn_h)
+
+        text_rect = QRectF(25.0, 0.0, max(60.0, btn_rect.left() - 32.0), float(self.height()))
+        elided = p.fontMetrics().elidedText(self._label_text, Qt.TextElideMode.ElideRight, int(text_rect.width()))
+        p.drawText(text_rect, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), elided)
+
+        # 右侧「MCP 接入助手」轻按钮（未接入态鎏金实底强化引导，已接入态精致细框）
+        bp = QPainterPath()
+        bp.addRoundedRect(btn_rect, 6.0, 6.0)
+        if self._state == "disconnected":
+            bfill = QColor(pal["gold_hi"] if self._hovered else pal["gold"])
+            bfg = QColor("#FDF7EF" if is_day else "#11151B")
+            p.fillPath(bp, bfill)
+        else:
+            bfill = QColor(255, 253, 249, 195) if is_day else QColor(28, 34, 44, 195)
+            bbd = QColor(pal["jade"] if self._state == "connected" else pal["gold"])
+            bbd.setAlpha(155 if self._hovered else 118)
+            p.fillPath(bp, bfill)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(bbd, 0.85))
+            p.drawPath(bp)
+            bfg = QColor(pal["jade"] if (self._state == "connected" and is_day) else (pal["jade_hi"] if self._state == "connected" else pal["gold"]))
+
+        ico_s = 11.0
+        ico_x = btn_rect.left() + 7.5
+        ico_y = btn_rect.center().y() - ico_s / 2.0
+        draw_rime_svg(p, "mcp_link", QRectF(ico_x, ico_y, ico_s, ico_s), bfg.name())
+
+        bfont = p.font()
+        bfont.setFamily(self._ui_font)
+        bfont.setPixelSize(10)
+        bfont.setBold(True)
+        p.setFont(bfont)
+        p.setPen(bfg)
+        p.drawText(
+            QRectF(ico_x + ico_s + 2.5, btn_rect.top(), btn_rect.right() - (ico_x + ico_s + 4.5), btn_rect.height()),
+            int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignCenter),
+            self._btn_text,
+        )
+
+
+class McpSetupDialog(_XuanjinSubDialog):
+    """傻瓜式 MCP 接入助手：一键检测客户端、一键写入（自动备份）、一键复制配置/话术与接口自检。"""
+
+    def __init__(self, parent: QWidget, dn: str, pal: Dict, ui_font: str) -> None:
+        super().__init__(parent, "MCP 接入助手", "mcp_link", dn, pal, ui_font, width=456)
+        self._test_done_sig = None
+        self._client_rows_box = QVBoxLayout()
+        self._client_rows_box.setSpacing(6)
+
+        # ── 顶部实时连接状态卡 ──
+        self._status_card = QFrame()
+        self._status_card.setObjectName("mcpStatusCard")
+        sc_lay = QVBoxLayout(self._status_card)
+        sc_lay.setContentsMargins(12, 10, 12, 10)
+        sc_lay.setSpacing(4)
+        top_row = QHBoxLayout()
+        top_row.setSpacing(7)
+        self._st_dot = QFrame()
+        self._st_dot.setFixedSize(8, 8)
+        self._st_title = QLabel("")
+        self._st_title.setStyleSheet(f'color: {pal["ink"]}; font-family: "{ui_font}"; font-size: 12.5px; font-weight: 700; background: transparent; border: none;')
+        top_row.addWidget(self._st_dot)
+        top_row.addWidget(self._st_title)
+        top_row.addStretch()
+        self._refresh_btn = QPushButton("刷新")
+        self._refresh_btn.setFixedHeight(22)
+        self._refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._refresh_btn.setStyleSheet(self._btn_qss(False))
+        self._refresh_btn.clicked.connect(self._refresh_all)
+        top_row.addWidget(self._refresh_btn)
+        sc_lay.addLayout(top_row)
+
+        self._st_desc = QLabel("")
+        self._st_desc.setWordWrap(True)
+        self._st_desc.setStyleSheet(f'color: {pal["ink_soft"]}; font-family: "{ui_font}"; font-size: 11px; background: transparent; border: none;')
+        sc_lay.addWidget(self._st_desc)
+        self._outer.addWidget(self._status_card)
+
+        # ── 分区一：常见 AI 客户端一键接入 ──
+        sec1 = QLabel("第一步 · 选择你的 AI 客户端一键接入")
+        sec1.setStyleSheet(f'color: {pal["gold"]}; font-family: "{ui_font}"; font-size: 11.5px; font-weight: 700; background: transparent;')
+        self._outer.addWidget(sec1)
+        self._outer.addLayout(self._client_rows_box)
+
+        # ── 分区二：傻瓜式通用快捷操作 ──
+        sec2 = QLabel("第二步 · 其他客户端或自检")
+        sec2.setStyleSheet(f'color: {pal["gold"]}; font-family: "{ui_font}"; font-size: 11.5px; font-weight: 700; background: transparent; margin-top: 2px;')
+        self._outer.addWidget(sec2)
+
+        qrow = QHBoxLayout()
+        qrow.setSpacing(7)
+        self._copy_json_btn = QPushButton("复制配置 JSON")
+        self._copy_json_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._copy_json_btn.setStyleSheet(self._btn_qss(False))
+        self._copy_json_btn.clicked.connect(self._copy_config_json)
+
+        self._copy_prompt_btn = QPushButton("复制给 AI 的话术")
+        self._copy_prompt_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._copy_prompt_btn.setStyleSheet(self._btn_qss(True))
+        self._copy_prompt_btn.clicked.connect(self._copy_ai_prompt)
+
+        self._test_btn = QPushButton("自检接口")
+        self._test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._test_btn.setStyleSheet(self._btn_qss(False))
+        self._test_btn.clicked.connect(self._run_self_test)
+
+        qrow.addWidget(self._copy_json_btn)
+        qrow.addWidget(self._copy_prompt_btn)
+        qrow.addWidget(self._test_btn)
+        self._outer.addLayout(qrow)
+
+        # ── L3 可折叠详情区（默认收起，保持界面简洁） ──
+        tog_row = QHBoxLayout()
+        tog_row.setSpacing(8)
+        self._tog_json_btn = QPushButton("展开配置预览")
+        self._tog_json_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._tog_json_btn.setStyleSheet(
+            f'QPushButton {{ background: transparent; color: {pal["ink_muted"]}; border: none; '
+            f'font-family: "{ui_font}"; font-size: 10.5px; padding: 2px 0; }}'
+            f'QPushButton:hover {{ color: {pal["gold"]}; }}'
+        )
+        self._tog_json_btn.clicked.connect(lambda: self._toggle_drawer("json"))
+
+        self._tog_tools_btn = QPushButton("查看 11 项可用能力")
+        self._tog_tools_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._tog_tools_btn.setStyleSheet(self._tog_json_btn.styleSheet())
+        self._tog_tools_btn.clicked.connect(lambda: self._toggle_drawer("tools"))
+
+        tog_row.addWidget(self._tog_json_btn)
+        tog_row.addWidget(QLabel("·"))
+        tog_row.itemAt(1).widget().setStyleSheet(f'color: {pal["ink_muted"]}; background: transparent;')
+        tog_row.addWidget(self._tog_tools_btn)
+        tog_row.addStretch()
+        self._outer.addLayout(tog_row)
+
+        self._drawer_box = QPlainTextEdit()
+        self._drawer_box.setReadOnly(True)
+        self._drawer_box.setFixedHeight(124)
+        self._drawer_box.setVisible(False)
+        self._drawer_box.setStyleSheet(
+            f'QPlainTextEdit {{ background: {pal["surface"]}; color: {pal["ink_soft"]}; '
+            f'border: 1px solid {pal["line_soft"]}; border-radius: 7px; padding: 7px 9px; '
+            f'font-family: "Consolas", "{ui_font}"; font-size: 10.5px; }}'
+        )
+        self._outer.addWidget(self._drawer_box)
+        self._drawer_mode = ""
+
+        # ── 底部提示条 ──
+        self._foot = QLabel("提示：写入前自动备份原配置（.bak），绝不触碰其他服务或任何密钥。")
+        self._foot.setWordWrap(True)
+        self._foot.setStyleSheet(
+            f'color: {pal["ink_soft"]}; background: {pal["surface"]}; border: 1px solid {pal["divider"]}; '
+            f'border-radius: 7px; padding: 6px 10px; font-family: "{ui_font}"; font-size: 10.5px;'
+        )
+        self._outer.addWidget(self._foot)
+
+        self._refresh_all()
+
+    def _toggle_drawer(self, mode: str) -> None:
+        if self._drawer_mode == mode and self._drawer_box.isVisible():
+            self._drawer_box.setVisible(False)
+            self._drawer_mode = ""
+            self._tog_json_btn.setText("展开配置预览")
+            self._tog_tools_btn.setText("查看 11 项可用能力")
+            self.adjustSize()
+            return
+        self._drawer_mode = mode
+        if mode == "json":
+            self._drawer_box.setPlainText(_build_mcp_snippet_json())
+            self._tog_json_btn.setText("收起配置预览")
+            self._tog_tools_btn.setText("查看 11 项可用能力")
+        else:
+            lines = [f"· {desc}  ({name})" for name, desc in MCP_TOOL_SUMMARIES]
+            self._drawer_box.setPlainText("\n".join(lines))
+            self._tog_tools_btn.setText("收起 11 项可用能力")
+            self._tog_json_btn.setText("展开配置预览")
+        self._drawer_box.setVisible(True)
+        self.adjustSize()
+
+    def _clear_client_rows(self) -> None:
+        while self._client_rows_box.count():
+            item = self._client_rows_box.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+    def _refresh_all(self) -> None:
+        pal = self._pal
+        ov = _get_mcp_overview()
+        st = ov["state"]
+        live = ov["live_sessions"]
+        cfg = ov["configured_clients"]
+
+        if st == "connected":
+            self._status_card.setStyleSheet(
+                f'QFrame#mcpStatusCard {{ background: {pal["jade_bg"]}; border: 1px solid {pal["jade_bd"]}; border-radius: 9px; }}'
+            )
+            self._st_dot.setStyleSheet(f'background: {pal["jade"]}; border-radius: 4px; border: none;')
+            parts = []
+            for s in live:
+                cn = str(s.get("client_name") or "MCP 客户端")
+                calls = int(s.get("tool_calls", 0))
+                parts.append(f"{cn}（已调用 {calls} 次）")
+            self._st_title.setText(f"MCP 已接入 · {len(live)} 个在线会话")
+            self._st_desc.setText("实时连接中：" + "；".join(parts) + "。悬浮条与灵动岛的小狼毫图标已点亮翠玉流金星环。")
+        elif st == "configured":
+            self._status_card.setStyleSheet(
+                f'QFrame#mcpStatusCard {{ background: {pal["sel_bg"]}; border: 1px solid {pal["line_active"]}; border-radius: 9px; }}'
+            )
+            self._st_dot.setStyleSheet(f'background: {pal["gold"]}; border-radius: 4px; border: none;')
+            cnames = "、".join(c["name"] for c in cfg)
+            self._st_title.setText(f"已写入 {cnames}，等待客户端连接")
+            self._st_desc.setText("配置已就绪！请重启或刷新对应的 AI 客户端，连上后此处和悬浮条图标会自动亮起翠玉星环。")
+        else:
+            self._status_card.setStyleSheet(
+                f'QFrame#mcpStatusCard {{ background: {pal["surface"]}; border: 1px solid {pal["divider"]}; border-radius: 9px; }}'
+            )
+            self._st_dot.setStyleSheet(f'background: {pal["ink_muted"]}; border-radius: 4px; border: none;')
+            self._st_title.setText("尚未接入 MCP")
+            self._st_desc.setText("在下方点一次「一键接入」，或直接复制话术发给任意 AI 助手即可搞定（无需手动查路径）。")
+
+        self._clear_client_rows()
+        for c in ov["clients"]:
+            row = QFrame()
+            row.setObjectName("mcpClientRow")
+            row.setStyleSheet(
+                f'QFrame#mcpClientRow {{ background: {pal["surface"]}; border: 1px solid {pal["line_soft"]}; border-radius: 8px; }}'
+            )
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(11, 7, 9, 7)
+            rl.setSpacing(8)
+
+            name_lbl = QLabel(c["name"])
+            name_lbl.setStyleSheet(f'color: {pal["ink"]}; font-family: "{self._ui_font}"; font-size: 12px; font-weight: 600; background: transparent; border: none;')
+
+            cst = c["status"]
+            if cst == "configured":
+                badge_txt, badge_col = "已写入", pal["jade"]
+            elif cst == "outdated":
+                badge_txt, badge_col = "路径待更新", pal["gold"]
+            elif cst == "invalid_json":
+                badge_txt, badge_col = "原配置异常", pal["seal"]
+            elif cst == "unconfigured":
+                badge_txt, badge_col = "未接入", pal["ink_muted"]
+            else:
+                badge_txt, badge_col = "未检测到", pal["ink_muted"]
+
+            badge = QLabel(badge_txt)
+            badge.setStyleSheet(
+                f'color: {badge_col}; background: transparent; border: 1px solid {badge_col}; '
+                f'border-radius: 6px; padding: 1px 6px; font-family: "{self._ui_font}"; font-size: 10px;'
+            )
+            rl.addWidget(name_lbl)
+            rl.addWidget(badge)
+            rl.addStretch()
+
+            if cst == "configured":
+                rm_btn = QPushButton("移除")
+                rm_btn.setFixedHeight(24)
+                rm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                rm_btn.setStyleSheet(self._btn_qss(False))
+                rm_btn.clicked.connect(lambda _=False, cc=c: self._apply_client(cc, remove=True))
+                rl.addWidget(rm_btn)
+            elif cst in ("unconfigured", "outdated"):
+                act_btn = QPushButton("更新路径" if cst == "outdated" else "一键接入")
+                act_btn.setFixedHeight(24)
+                act_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                act_btn.setStyleSheet(self._btn_qss(True))
+                act_btn.clicked.connect(lambda _=False, cc=c: self._apply_client(cc, remove=False))
+                rl.addWidget(act_btn)
+            elif cst == "missing":
+                hint_lbl = QLabel("未安装")
+                hint_lbl.setStyleSheet(f'color: {pal["ink_muted"]}; font-family: "{self._ui_font}"; font-size: 10.5px; background: transparent; border: none;')
+                rl.addWidget(hint_lbl)
+            self._client_rows_box.addWidget(row)
+
+        self.adjustSize()
+
+    def _apply_client(self, client: Dict, remove: bool) -> None:
+        ok, msg = _write_mcp_client_config(client, remove=remove)
+        self._set_foot(msg, ok=ok)
+        self._refresh_all()
+
+    def _copy_config_json(self) -> None:
+        QApplication.clipboard().setText(_build_mcp_snippet_json())
+        self._set_foot("已复制通用配置 JSON（已填好本机真实路径），直接粘贴到任意支持 MCP 的客户端即可。", ok=True)
+
+    def _copy_ai_prompt(self) -> None:
+        QApplication.clipboard().setText(_build_mcp_ai_prompt())
+        self._set_foot("已复制给 AI 的接入话术！直接发给你正在用的 AI 助手，它会帮你一键接好。", ok=True)
+
+    def _run_self_test(self) -> None:
+        self._test_btn.setEnabled(False)
+        self._test_btn.setText("自检中…")
+        self._set_foot("正在本地实测 stdio 握手与工具列表...", ok=True)
+        QApplication.processEvents()
+        ok, msg = _run_mcp_self_test()
+        self._test_btn.setEnabled(True)
+        self._test_btn.setText("自检接口")
+        self._set_foot(msg, ok=ok)
+
+    def _set_foot(self, msg: str, ok: bool = True) -> None:
+        pal = self._pal
+        col = pal["jade"] if (ok and self._dn == "day") else (pal["jade_hi"] if ok else pal["seal"])
+        bd = pal["jade_bd"] if ok else pal["seal"]
+        self._foot.setText(msg)
+        self._foot.setStyleSheet(
+            f'color: {col}; background: {pal["surface"]}; border: 1px solid {bd}; '
+            f'border-radius: 7px; padding: 6px 10px; font-family: "{self._ui_font}"; font-size: 10.5px;'
+        )
+
+
 class UserSyncDialog(_XuanjinSubDialog):
     """用户资料同步弹窗（支持自定义网盘同步目录、实时进度反馈、查看上次同步状态与一键打开备份目录）."""
 
@@ -2723,6 +3397,7 @@ class RimeHubWindow(QWidget):
         self._sync_timer = QTimer(self)
         self._sync_timer.timeout.connect(self._poll_system_theme)
         self._sync_timer.start(2500)
+        self._last_mcp_state: Optional[str] = None
 
         self._row_icons: List[SvgIconWidget] = []
         self._row_labels: List[QLabel] = []
@@ -2757,6 +3432,8 @@ class RimeHubWindow(QWidget):
                 self.showNormal()
                 self.raise_()
                 self.activateWindow()
+            elif msg == "mcp_changed":
+                self._refresh_mcp_banner()
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -2788,6 +3465,12 @@ class RimeHubWindow(QWidget):
         hdr.addWidget(self.deploy_btn)
         hdr.addWidget(self.close_btn)
         outer.addLayout(hdr)
+
+        # 顶部 MCP 实时状态与傻瓜式接入助手横条
+        self.mcp_banner = McpStatusBanner(self)
+        self.mcp_banner.clicked.connect(self._open_mcp_assistant)
+        outer.addWidget(self.mcp_banner)
+        self._refresh_mcp_banner()
 
         # 平滑滚动主区
         self.scroll = SmoothScrollArea()
@@ -3122,6 +3805,18 @@ class RimeHubWindow(QWidget):
         if dlg._did_sync:
             self.foot_lbl.setText("用户资料同步完成，个人词库与配置已备份")
 
+    def _open_mcp_assistant(self) -> None:
+        dlg = McpSetupDialog(self, self.dn, PALETTES[self.dn], self.ui_font)
+        dlg.exec()
+        self._refresh_mcp_banner()
+
+    def _refresh_mcp_banner(self) -> None:
+        if not hasattr(self, "mcp_banner"):
+            return
+        ov = _get_mcp_overview()
+        self._last_mcp_state = ov["state"]
+        self.mcp_banner.set_overview(ov)
+
     def _on_restart_weasel(self) -> None:
         self.foot_lbl.setText("正在重启小狼毫算法服务…")
         restart_weasel_server()
@@ -3251,6 +3946,7 @@ class RimeHubWindow(QWidget):
         self._deploy_timer.start(10)
 
     def _poll_system_theme(self) -> None:
+        self._refresh_mcp_banner()
         if self.state.get("appearance_mode", "night") != "follow":
             return
         sys_dn = read_windows_system_theme()
@@ -3335,6 +4031,9 @@ class RimeHubWindow(QWidget):
         self.pin_btn.set_colors(p, active=bool(self.state.get("always_on_top", False)))
         self.deploy_btn.set_colors(p)
         self.close_btn.set_colors(p)
+        if hasattr(self, "mcp_banner"):
+            self.mcp_banner.apply_style(p, self.dn, f)
+            self._refresh_mcp_banner()
 
         self.scroll.setStyleSheet(
             f"QScrollArea {{ background: transparent; }}"
