@@ -36,8 +36,11 @@ from PySide6.QtWidgets import (
 
 from rime_icons import draw_rime_svg
 from rime_voice import (
+    ASR_PRESETS,
     ASR_PRESET_MAP,
+    PROXY_MODES,
     MicLevelTester,
+    get_provider_key_group,
     get_provider_key_presets,
     list_audio_input_devices,
     load_voice_secrets,
@@ -1383,6 +1386,7 @@ class VoiceSettingsDialog(QDialog):
     def __init__(self, parent: QWidget, provider: str, dn: str, pal: Dict, ui_font: str) -> None:
         super().__init__(parent)
         self._provider = provider if provider in ASR_PRESET_MAP else "moss"
+        self._key_group = get_provider_key_group(self._provider)
         self._dn = dn
         self._pal = pal
         self._ui_font = ui_font
@@ -1398,6 +1402,8 @@ class VoiceSettingsDialog(QDialog):
         self._val_labels: List[QLabel] = []
         self._ink_sliders: List[InkBrushSlider] = []
         self._selected_device = str(self._sec.get("input_device_name") or "").strip()
+        raw_pm = str(self._sec.get("proxy_mode") or "auto").strip().lower()
+        self._proxy_mode = raw_pm if any(m[0] == raw_pm for m in PROXY_MODES) else "auto"
         self._mic_tester = MicLevelTester(lambda r: self.rms_ready.emit(r), device_name=self._selected_device)
         self._calibrating = False
         self._calib_samples: List[float] = []
@@ -1574,6 +1580,20 @@ class VoiceSettingsDialog(QDialog):
         m_row.addWidget(self.model_edit, 1)
         root.addLayout(m_row)
 
+        p_row = QHBoxLayout()
+        p_row.setSpacing(6)
+        p_ico = SvgIconWidget("sliders", 14)
+        p_lbl = QLabel("网络代理")
+        p_lbl.setFixedWidth(64)
+        self._row_icons.append(p_ico)
+        self._labels.append(p_lbl)
+        self.proxy_combo = AgyDropdownButton(PROXY_MODES, self._proxy_mode, self._on_proxy_mode_changed)
+        self.proxy_combo.setMinimumWidth(0)
+        p_row.addWidget(p_ico)
+        p_row.addWidget(p_lbl)
+        p_row.addWidget(self.proxy_combo, 1)
+        root.addLayout(p_row)
+
         self._div = QFrame()
         self._div.setFixedHeight(1)
         root.addWidget(self._div)
@@ -1693,6 +1713,16 @@ class VoiceSettingsDialog(QDialog):
         self.dev_combo.set_options(opts, self._selected_device)
         count = max(0, len(opts) - 1)
         self.status_lbl.setText(f"已刷新输入音源列表，共检测到 {count} 个设备")
+
+    def _on_proxy_mode_changed(self, mode: str) -> None:
+        self._proxy_mode = str(mode or "auto").strip().lower()
+        hints = {
+            "auto": "智能分流：国内接口直连、海外接口走系统代理（点测试连通可立即验证）",
+            "direct": "强制直连：所有语音接口忽略系统代理直接连接",
+            "system": "跟随系统代理：统一走 Windows 当前系统代理",
+        }
+        if hasattr(self, "status_lbl"):
+            self.status_lbl.setText(hints.get(self._proxy_mode, "已切换网络代理策略"))
 
     def _on_input_device_changed(self, dev_name: str) -> None:
         self._selected_device = str(dev_name or "").strip()
@@ -1843,13 +1873,13 @@ class VoiceSettingsDialog(QDialog):
 
     def _add_key_preset(self) -> None:
         idx = len(self._key_presets) + 1
-        prefix = self._provider.upper() if self._provider != "custom" else "KEY"
+        prefix = self._key_group.upper() if self._key_group != "custom" else "KEY"
         existing_names = {p["name"] for p in self._key_presets}
         name = f"{prefix}{idx:02d}"
         while name in existing_names:
             idx += 1
             name = f"{prefix}{idx:02d}"
-        new_id = f"{self._provider}_{idx}_{int(os.getpid())}"
+        new_id = f"{self._key_group}_{idx}_{int(os.getpid())}"
         self._key_presets.append({"id": new_id, "name": name, "key": ""})
         self._active_preset_id = new_id
         self._rebuild_preset_pills()
@@ -1885,11 +1915,11 @@ class VoiceSettingsDialog(QDialog):
 
         sec = load_voice_secrets()
         keys = dict(sec.get("keys") or {})
-        keys[self._provider] = cur["key"]
+        keys[self._key_group] = cur["key"]
         key_presets = dict(sec.get("key_presets") or {})
-        key_presets[self._provider] = [dict(p) for p in self._key_presets]
+        key_presets[self._key_group] = [dict(p) for p in self._key_presets]
         active_map = dict(sec.get("active_key_preset") or {})
-        active_map[self._provider] = self._active_preset_id
+        active_map[self._key_group] = self._active_preset_id
 
         sec["provider"] = self._provider
         sec["keys"] = keys
@@ -1902,6 +1932,7 @@ class VoiceSettingsDialog(QDialog):
         sec["silence_cut_sec"] = round(self.sil_cut_sl.value() / 10.0, 2)
         sec["hotwords"] = self.hotwords_edit.text().strip()
         sec["input_device_name"] = self._selected_device
+        sec["proxy_mode"] = self._proxy_mode
         sec["auto_punct"] = True
         save_voice_secrets(sec)
 
@@ -1977,6 +2008,7 @@ class VoiceSettingsDialog(QDialog):
         self.del_preset_btn.setStyleSheet(btn_sub)
         self._style_preset_pills()
         self.eye_btn.setStyleSheet(btn_sub)
+        self.proxy_combo.apply_style(p, f)
         self.dev_combo.apply_style(p, f)
         self.dev_refresh_btn.setStyleSheet(btn_sub)
         self.mic_test_btn.setStyleSheet(btn_sub)
@@ -2903,14 +2935,7 @@ class RimeHubWindow(QWidget):
         )
         self.voice_dd = self._add_dropdown_row(
             bl, "voice_mic", "语音接口",
-            [
-                ("moss", "MOSS 模思语音"),
-                ("siliconflow", "硅基流动 SenseVoice"),
-                ("groq", "Groq Whisper"),
-                ("openai", "OpenAI Whisper"),
-                ("dashscope", "阿里云通义 ASR"),
-                ("custom", "自定义兼容端口"),
-            ],
+            [(p["id"], p["label"]) for p in ASR_PRESETS],
             self.state.get("voice_provider", "moss"),
             lambda v: self._set_kb_state("voice_provider", v),
         )
@@ -3152,15 +3177,8 @@ class RimeHubWindow(QWidget):
             notify_kb_setting(f"auto_collapse:{sec}")
             self.foot_lbl.setText("已关闭软键盘自动收缩" if sec <= 0 else f"软键盘空闲自动收缩 · {sec}秒")
         elif key == "voice_provider":
-            names = {
-                "moss": "MOSS 模思语音",
-                "siliconflow": "硅基流动 SenseVoice",
-                "groq": "Groq Whisper",
-                "openai": "OpenAI Whisper",
-                "dashscope": "阿里云通义 ASR",
-                "custom": "自定义兼容端口",
-            }
-            self.foot_lbl.setText(f"已切换语音接口 · {names.get(val, val)}")
+            label = ASR_PRESET_MAP.get(val, {}).get("label", val)
+            self.foot_lbl.setText(f"已切换语音接口 · {label}")
         elif key == "voice_mode":
             names = {"free": "自由输入", "click": "点击输入"}
             self.foot_lbl.setText(f"已切换识别模式 · {names.get(val, val)}")

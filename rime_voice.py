@@ -18,6 +18,7 @@ import json
 import math
 import os
 import queue
+import re
 import struct
 import threading
 import time
@@ -41,9 +42,17 @@ ASR_PRESETS: List[Dict[str, str]] = [
     },
     {
         "id": "siliconflow",
-        "label": "硅基流动 SenseVoice",
+        "label": "硅基流动 SenseVoice（免费）",
         "base_url": "https://api.siliconflow.cn/v1/audio/transcriptions",
         "model": "FunAudioLLM/SenseVoiceSmall",
+        "key_group": "siliconflow",
+    },
+    {
+        "id": "siliconflow_tele",
+        "label": "硅基流动 TeleSpeech（免费抗噪）",
+        "base_url": "https://api.siliconflow.cn/v1/audio/transcriptions",
+        "model": "TeleAI/TeleSpeechASR",
+        "key_group": "siliconflow",
     },
     {
         "id": "groq",
@@ -73,6 +82,13 @@ ASR_PRESETS: List[Dict[str, str]] = [
 
 ASR_PRESET_MAP: Dict[str, Dict[str, str]] = {p["id"]: p for p in ASR_PRESETS}
 
+PROXY_MODES: List[Tuple[str, str]] = [
+    ("auto", "智能分流（国内直连）"),
+    ("direct", "强制直连（忽略代理）"),
+    ("system", "跟随系统代理"),
+]
+_VALID_PROXY_MODES = {m[0] for m in PROXY_MODES}
+
 
 def load_voice_secrets() -> Dict[str, Any]:
     default: Dict[str, Any] = {
@@ -82,6 +98,7 @@ def load_voice_secrets() -> Dict[str, Any]:
         "active_key_preset": {},
         "custom_url": "",
         "custom_model": "whisper-1",
+        "proxy_mode": "auto",
         "vad_threshold": 0.012,
         "silence_cut_sec": 1.2,
         "hotwords": "",
@@ -107,23 +124,32 @@ def load_voice_secrets() -> Dict[str, Any]:
     return default
 
 
+def get_provider_key_group(provider: str) -> str:
+    """获取厂商对应的密钥分组 ID（同平台多模型共享同一组 API Key，避免重复填写）。"""
+    pid = (provider or "moss").strip().lower()
+    preset = ASR_PRESET_MAP.get(pid)
+    if preset and preset.get("key_group"):
+        return str(preset["key_group"]).strip().lower()
+    return pid
+
+
 def get_provider_key_presets(sec: Dict[str, Any], provider: str) -> Tuple[List[Dict[str, str]], str]:
     """获取指定厂商的 API Key 预设列表与当前激活预设 ID（自动兼容迁移旧版单 Key 配置）。"""
-    pid = (provider or "moss").strip().lower()
-    raw_list = (sec.get("key_presets") or {}).get(pid)
+    gid = get_provider_key_group(provider)
+    raw_list = (sec.get("key_presets") or {}).get(gid)
     presets: List[Dict[str, str]] = []
     if isinstance(raw_list, list):
         for idx, item in enumerate(raw_list):
             if isinstance(item, dict):
-                item_id = str(item.get("id") or f"{pid}_{idx + 1}").strip()
+                item_id = str(item.get("id") or f"{gid}_{idx + 1}").strip()
                 item_name = str(item.get("name") or f"预设{idx + 1:02d}").strip()
                 item_key = str(item.get("key") or "").strip()
                 presets.append({"id": item_id, "name": item_name, "key": item_key})
     if not presets:
-        legacy_key = str((sec.get("keys") or {}).get(pid) or "").strip()
-        default_name = f"{pid.upper()}01" if pid != "custom" else "默认密钥"
-        presets.append({"id": f"{pid}_1", "name": default_name, "key": legacy_key})
-    active_id = str((sec.get("active_key_preset") or {}).get(pid) or "").strip()
+        legacy_key = str((sec.get("keys") or {}).get(gid) or "").strip()
+        default_name = f"{gid.upper()}01" if gid != "custom" else "默认密钥"
+        presets.append({"id": f"{gid}_1", "name": default_name, "key": legacy_key})
+    active_id = str((sec.get("active_key_preset") or {}).get(gid) or "").strip()
     if not any(p["id"] == active_id for p in presets):
         active_id = presets[0]["id"]
     return presets, active_id
@@ -150,9 +176,10 @@ def resolve_asr_config(provider: Optional[str] = None) -> Dict[str, str]:
     else:
         base_url = preset["base_url"]
         model = preset["model"]
+    gid = get_provider_key_group(pid)
     presets, active_id = get_provider_key_presets(sec, pid)
     active_item = next((p for p in presets if p["id"] == active_id), presets[0])
-    api_key = str(active_item.get("key") or (sec.get("keys") or {}).get(pid) or "").strip()
+    api_key = str(active_item.get("key") or (sec.get("keys") or {}).get(gid) or "").strip()
     hotwords = str(sec.get("hotwords") or "").strip()
     auto_punct = bool(sec.get("auto_punct", True))
     prompt_parts: List[str] = []
@@ -160,6 +187,9 @@ def resolve_asr_config(provider: Optional[str] = None) -> Dict[str, str]:
         prompt_parts.append("请使用规范简体中文标点符号（逗号、句号、问号、感叹号），短句和短语也请自然断句并补全标点。")
     if hotwords:
         prompt_parts.append(f"常见专有名词与热词：{hotwords}。")
+    proxy_mode = str(sec.get("proxy_mode") or "auto").strip().lower()
+    if proxy_mode not in _VALID_PROXY_MODES:
+        proxy_mode = "auto"
     return {
         "provider": pid,
         "label": preset["label"],
@@ -167,6 +197,7 @@ def resolve_asr_config(provider: Optional[str] = None) -> Dict[str, str]:
         "base_url": base_url,
         "model": model,
         "api_key": api_key,
+        "proxy_mode": proxy_mode,
         "prompt": " ".join(prompt_parts).strip(),
     }
 
@@ -744,6 +775,49 @@ def _short_rotate_reason(code: int, detail: str) -> str:
     return f"异常(HTTP {code})"
 
 
+_ASR_TAG_RE = re.compile(r"<\|[^|<>]{1,32}\|>")
+_ASR_EMPTY_PUNCT_RE = re.compile(r"^[\s.,!?;:，。！？；：、…—\-~·'\"`]+$")
+
+
+def _clean_asr_text(text: str) -> str:
+    """清洗上游 ASR 透传的控制标签（如 SenseVoice 的 <|zh|><|NEUTRAL|><|Speech|>）与静音孤立标点。"""
+    cleaned = _ASR_TAG_RE.sub("", str(text or ""))
+    cleaned = re.sub(r"[\r\n\t]+", " ", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    if not cleaned or _ASR_EMPTY_PUNCT_RE.match(cleaned):
+        return ""
+    return cleaned
+
+
+_DOMESTIC_ASR_GROUPS = {"moss", "siliconflow", "dashscope"}
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_NET_FAIL_LOCK = threading.Lock()
+_NET_FAIL_STREAK: Dict[str, int] = {}
+_NET_FAIL_HINT_THRESHOLD = 2
+
+
+def _record_net_result(provider_group: str, net_failed: bool) -> int:
+    """记录指定厂商分组的连续网络异常次数（成功即清零），返回最新连续失败次数。"""
+    gid = str(provider_group or "default").strip().lower()
+    with _NET_FAIL_LOCK:
+        if not net_failed:
+            _NET_FAIL_STREAK[gid] = 0
+            return 0
+        cnt = _NET_FAIL_STREAK.get(gid, 0) + 1
+        _NET_FAIL_STREAK[gid] = cnt
+        return cnt
+
+
+def should_use_direct_connection(provider: str, proxy_mode: Optional[str] = None) -> bool:
+    """根据用户选择的网络代理策略与当前厂商，判断是否绕过系统代理直连。"""
+    mode = str(proxy_mode or "auto").strip().lower()
+    if mode == "direct":
+        return True
+    if mode == "system":
+        return False
+    return get_provider_key_group(provider) in _DOMESTIC_ASR_GROUPS
+
+
 def _post_transcribe_once(
     base_url: str,
     body: bytes,
@@ -752,8 +826,9 @@ def _post_transcribe_once(
     provider: str,
     label: str,
     timeout: float,
+    proxy_mode: str = "auto",
 ) -> Tuple[bool, str, bool, str]:
-    """执行单 Key 的识别请求（含临时网络/5xx 1次自动重试）。
+    """执行单 Key 的识别请求（含临时网络/5xx 1次自动重试；支持智能分流/强制直连/跟随系统代理）。
     返回: (ok, text_or_friendly_err, rotatable_key_err, short_reason)
     """
     headers = {
@@ -764,21 +839,26 @@ def _post_transcribe_once(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
+    gid = get_provider_key_group(provider)
+    use_direct = should_use_direct_connection(provider, proxy_mode)
     last_err = ""
     last_rotatable = False
     last_short = ""
     for attempt in range(2):
         req = urllib.request.Request(base_url, data=body, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            open_fn = _DIRECT_OPENER.open if use_direct else urllib.request.urlopen
+            with open_fn(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
+            _record_net_result(gid, False)
             try:
                 parsed = json.loads(raw)
                 text = str(parsed.get("text") or parsed.get("transcript") or "").strip()
             except json.JSONDecodeError:
                 text = raw.strip()
-            return True, text, False, ""
+            return True, _clean_asr_text(text), False, ""
         except urllib.error.HTTPError as he:
+            _record_net_result(gid, False)
             detail = ""
             try:
                 detail = he.read().decode("utf-8", errors="replace")[:260]
@@ -801,6 +881,9 @@ def _post_transcribe_once(
             if retryable and attempt == 0:
                 time.sleep(0.6)
                 continue
+            streak = _record_net_result(gid, True)
+            if streak >= _NET_FAIL_HINT_THRESHOLD and not use_direct:
+                friendly = f"{friendly}。已连续 {streak} 次连接异常，建议到语音设置将「网络代理」切换为「智能分流」或「强制直连」"
             return False, friendly, False, ""
     return False, last_err or "语音识别失败", last_rotatable, last_short
 
@@ -822,9 +905,14 @@ def transcribe_wav_bytes(
     if not api_key and pid != "custom":
         return False, f"未配置 {cfg['label']} API Key"
 
-    fields: Dict[str, str] = {"model": model, "response_format": "json", "language": "zh"}
-    if cfg.get("prompt"):
-        fields["prompt"] = cfg["prompt"]
+    gid = get_provider_key_group(pid)
+    if gid == "siliconflow":
+        # 硅基流动音频转写端点仅接受 model + file，额外字段（prompt/language/response_format）可能被拒绝
+        fields: Dict[str, str] = {"model": model}
+    else:
+        fields = {"model": model, "response_format": "json", "language": "zh"}
+        if cfg.get("prompt"):
+            fields["prompt"] = cfg["prompt"]
     body, content_type = _build_multipart(fields, "file", "speech.wav", "audio/wav", wav_bytes)
 
     sec = load_voice_secrets()
@@ -839,9 +927,10 @@ def transcribe_wav_bytes(
     if not ordered:
         ordered = [{"id": active_id, "name": cfg.get("preset_name") or pid.upper(), "key": api_key}]
 
+    proxy_mode = cfg.get("proxy_mode", "auto")
     first_item = ordered[0]
     ok, res_txt, rotatable, first_reason = _post_transcribe_once(
-        base_url, body, content_type, first_item["key"], pid, cfg["label"], timeout
+        base_url, body, content_type, first_item["key"], pid, cfg["label"], timeout, proxy_mode
     )
     if ok or (not allow_rotate) or (not rotatable) or len(ordered) <= 1:
         return ok, res_txt
@@ -851,13 +940,13 @@ def transcribe_wav_bytes(
     for cand in ordered[1:]:
         tried_names.append(cand["name"])
         ok2, res_txt2, _rot2, _rsn2 = _post_transcribe_once(
-            base_url, body, content_type, cand["key"], pid, cfg["label"], timeout
+            base_url, body, content_type, cand["key"], pid, cfg["label"], timeout, proxy_mode
         )
         if ok2:
             try:
                 latest_sec = load_voice_secrets()
-                latest_sec.setdefault("active_key_preset", {})[pid] = cand["id"]
-                latest_sec.setdefault("keys", {})[pid] = cand["key"]
+                latest_sec.setdefault("active_key_preset", {})[gid] = cand["id"]
+                latest_sec.setdefault("keys", {})[gid] = cand["key"]
                 save_voice_secrets(latest_sec)
             except Exception:
                 pass
