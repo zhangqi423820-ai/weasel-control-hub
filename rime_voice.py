@@ -16,6 +16,7 @@ from ctypes import wintypes
 import io
 import json
 import math
+import os
 import queue
 import struct
 import threading
@@ -85,6 +86,7 @@ def load_voice_secrets() -> Dict[str, Any]:
         "silence_cut_sec": 1.2,
         "hotwords": "",
         "auto_punct": True,
+        "input_device_name": "",
     }
     try:
         if SECRETS_PATH.exists():
@@ -170,11 +172,63 @@ def resolve_asr_config(provider: Optional[str] = None) -> Dict[str, str]:
 
 
 # ── Win32 Unicode 文本直接注入（不占用剪贴板，支持任意中英文与标点） ────────────
-_user32 = ctypes.windll.user32
+_user32 = ctypes.WinDLL("user32", use_last_error=True)
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 _INPUT_KEYBOARD = 1
 _KEYEVENTF_UNICODE = 0x0004
 _KEYEVENTF_KEYUP = 0x0002
+_WM_CHAR = 0x0102
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_TOKEN_QUERY = 0x0008
+_TOKEN_ELEVATION_CLASS = 20
 _ULONG_PTR = ctypes.c_ulonglong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_ulong
+
+
+class _GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hwndActive", wintypes.HWND),
+        ("hwndFocus", wintypes.HWND),
+        ("hwndCapture", wintypes.HWND),
+        ("hwndMenuOwner", wintypes.HWND),
+        ("hwndMoveSize", wintypes.HWND),
+        ("hwndCaret", wintypes.HWND),
+        ("rcCaret", wintypes.RECT),
+    ]
+
+
+class _TOKEN_ELEVATION(ctypes.Structure):
+    _fields_ = [("TokenIsElevated", wintypes.DWORD)]
+
+
+_user32.GetForegroundWindow.argtypes = []
+_user32.GetForegroundWindow.restype = wintypes.HWND
+_user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+_user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+_user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+_user32.GetClassNameW.restype = ctypes.c_int
+_user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+_user32.GetWindowTextW.restype = ctypes.c_int
+_user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+_user32.GetAsyncKeyState.restype = ctypes.c_short
+_user32.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.POINTER(_GUITHREADINFO)]
+_user32.GetGUIThreadInfo.restype = wintypes.BOOL
+_user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+_user32.PostMessageW.restype = wintypes.BOOL
+_kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+_kernel32.OpenProcess.restype = wintypes.HANDLE
+_kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+_kernel32.CloseHandle.restype = wintypes.BOOL
+_kernel32.GetCurrentProcess.argtypes = []
+_kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+_kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+_kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+_advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+_advapi32.OpenProcessToken.restype = wintypes.BOOL
+_advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+_advapi32.GetTokenInformation.restype = wintypes.BOOL
 
 
 class _KEYBDINPUT(ctypes.Structure):
@@ -264,35 +318,334 @@ def _copy_to_clipboard_win32(text: str) -> bool:
         u32.CloseClipboard()
 
 
-def type_unicode_text(text: str) -> bool:
-    """将识别到的文本直接以 UTF-16 Unicode 事件注入当前焦点输入框；返回 False 表示被系统权限拦截。"""
-    if not text:
-        return True
+_user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
+_user32.SendInput.restype = wintypes.UINT
+
+
+def is_current_process_elevated() -> bool:
+    """检查当前进程是否以管理员权限运行."""
+    tok = wintypes.HANDLE()
+    if not _advapi32.OpenProcessToken(_kernel32.GetCurrentProcess(), _TOKEN_QUERY, ctypes.byref(tok)):
+        return False
+    try:
+        elev = _TOKEN_ELEVATION()
+        ret_len = wintypes.DWORD(0)
+        if _advapi32.GetTokenInformation(tok, _TOKEN_ELEVATION_CLASS, ctypes.byref(elev), ctypes.sizeof(elev), ctypes.byref(ret_len)):
+            return bool(elev.TokenIsElevated)
+        return False
+    finally:
+        _kernel32.CloseHandle(tok)
+
+
+def _query_process_elevation_and_name(pid: int) -> Tuple[Optional[bool], str]:
+    """返回 (是否管理员权限或None未知, 进程可执行文件名)."""
+    if not pid:
+        return None, ""
+    ctypes.set_last_error(0)
+    hproc = _kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not hproc:
+        err = ctypes.get_last_error()
+        # 自身非管理员且目标连 LIMITED_INFORMATION 都拒绝访问时，视作权限受限
+        return (True if err == 5 and not is_current_process_elevated() else None), ""
+    try:
+        proc_name = ""
+        buf = ctypes.create_unicode_buffer(512)
+        sz = wintypes.DWORD(512)
+        if _kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(sz)):
+            proc_name = os.path.basename(buf.value)
+        elevated: Optional[bool] = None
+        tok = wintypes.HANDLE()
+        ctypes.set_last_error(0)
+        if _advapi32.OpenProcessToken(hproc, _TOKEN_QUERY, ctypes.byref(tok)):
+            try:
+                elev = _TOKEN_ELEVATION()
+                ret_len = wintypes.DWORD(0)
+                if _advapi32.GetTokenInformation(tok, _TOKEN_ELEVATION_CLASS, ctypes.byref(elev), ctypes.sizeof(elev), ctypes.byref(ret_len)):
+                    elevated = bool(elev.TokenIsElevated)
+            finally:
+                _kernel32.CloseHandle(tok)
+        else:
+            tok_err = ctypes.get_last_error()
+            # Windows 11 下 OpenProcess(LIMITED) 常能成功拿到进程名，但 OpenProcessToken 对管理员进程会返回 ERROR_ACCESS_DENIED (5)
+            if tok_err == 5 and not is_current_process_elevated():
+                elevated = True
+        return elevated, proc_name
+    finally:
+        _kernel32.CloseHandle(hproc)
+
+
+def _get_window_class(hwnd: int) -> str:
+    if not hwnd:
+        return ""
+    buf = ctypes.create_unicode_buffer(256)
+    n = int(_user32.GetClassNameW(wintypes.HWND(hwnd), buf, 256))
+    return buf.value[:n] if n > 0 else ""
+
+
+def _get_focus_hwnd_for_window(hwnd: int) -> Tuple[int, str]:
+    if not hwnd:
+        return 0, ""
+    tid = int(_user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), None))
+    if tid:
+        gti = _GUITHREADINFO()
+        gti.cbSize = ctypes.sizeof(_GUITHREADINFO)
+        if _user32.GetGUIThreadInfo(tid, ctypes.byref(gti)) and gti.hwndFocus:
+            fhwnd = int(gti.hwndFocus)
+            return fhwnd, _get_window_class(fhwnd)
+    return int(hwnd), _get_window_class(hwnd)
+
+
+def _get_pressed_modifiers() -> List[str]:
+    checks = ((0x11, "Ctrl"), (0x12, "Alt"), (0x10, "Shift"), (0x5B, "LWin"), (0x5C, "RWin"))
+    down: List[str] = []
+    for vk, label in checks:
+        if int(_user32.GetAsyncKeyState(vk)) & 0x8000:
+            down.append(label)
+    return down
+
+
+def _get_window_title(hwnd: int) -> str:
+    if not hwnd:
+        return ""
+    buf = ctypes.create_unicode_buffer(128)
+    n = int(_user32.GetWindowTextW(wintypes.HWND(hwnd), buf, 128))
+    return buf.value[:n].strip() if n > 0 else ""
+
+
+def _get_foreground_target_info() -> Dict[str, Any]:
+    fg = int(_user32.GetForegroundWindow() or 0)
+    pid_val = wintypes.DWORD(0)
+    if fg:
+        _user32.GetWindowThreadProcessId(wintypes.HWND(fg), ctypes.byref(pid_val))
+    pid = int(pid_val.value)
+    self_elev = is_current_process_elevated()
+    tgt_elev, proc_name = _query_process_elevation_and_name(pid)
+    focus_hwnd, focus_cls = _get_focus_hwnd_for_window(fg)
+    title = _get_window_title(fg)
+    pname = proc_name or "未知程序"
+    if pname.lower() in ("pythonw.exe", "python.exe", "electron.exe") and title:
+        display_name = f"{title[:28]}（{pname}）"
+    else:
+        display_name = pname
+    return {
+        "hwnd": fg,
+        "focus_hwnd": focus_hwnd,
+        "pid": pid,
+        "proc_name": pname,
+        "display_name": display_name,
+        "window_title": title[:40],
+        "class_name": focus_cls or _get_window_class(fg) or "未知窗口",
+        "self_elevated": self_elev,
+        "target_elevated": tgt_elev,
+        "mods_down": _get_pressed_modifiers(),
+    }
+
+
+def _is_standard_wm_char_class(class_name: str) -> bool:
+    cls = (class_name or "").strip().lower()
+    if not cls:
+        return False
+    return cls in ("edit", "scintilla", "richedit", "richedit20w", "richedit20a", "richedit50w") or cls.startswith("richedit")
+
+
+def _try_wm_char_fallback(focus_hwnd: int, text: str) -> bool:
+    """零剪贴板兜底：仅对标准 Win32 编辑框直投 UTF-16 WM_CHAR 消息."""
+    if not focus_hwnd or not text:
+        return False
     raw_u16 = text.encode("utf-16-le")
     units = struct.unpack(f"<{len(raw_u16) // 2}H", raw_u16)
-    items: List[_INPUT] = []
+    posted = 0
     for u in units:
-        if u == 0x000A:  # \n -> Enter
-            items.append(_INPUT(type=_INPUT_KEYBOARD, u=_INPUT_U(ki=_KEYBDINPUT(wVk=0x0D, wScan=0, dwFlags=0, time=0, dwExtraInfo=0))))
-            items.append(_INPUT(type=_INPUT_KEYBOARD, u=_INPUT_U(ki=_KEYBDINPUT(wVk=0x0D, wScan=0, dwFlags=_KEYEVENTF_KEYUP, time=0, dwExtraInfo=0))))
-            continue
         if u == 0x000D:
             continue
-        items.append(_INPUT(type=_INPUT_KEYBOARD, u=_INPUT_U(ki=_KEYBDINPUT(wVk=0, wScan=u, dwFlags=_KEYEVENTF_UNICODE, time=0, dwExtraInfo=0))))
-        items.append(_INPUT(type=_INPUT_KEYBOARD, u=_INPUT_U(ki=_KEYBDINPUT(wVk=0, wScan=u, dwFlags=_KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP, time=0, dwExtraInfo=0))))
-    if not items:
-        return True
-    chunk_sz = 2000
-    total_sent = 0
-    for i in range(0, len(items), chunk_sz):
-        batch = items[i : i + chunk_sz]
+        ch = 0x000D if u == 0x000A else u
+        ctypes.set_last_error(0)
+        if _user32.PostMessageW(wintypes.HWND(focus_hwnd), _WM_CHAR, ch, 1):
+            posted += 1
+        else:
+            return False
+    return posted > 0
+
+
+def _log_commit_diag(reason: str, info: Dict[str, Any], char_len: int, expected: int, sent: int, last_err: int, extra: str = "") -> None:
+    """向 voice_error.log 写入分类上屏排查日志（绝不记录用户语音原文，仅记录元数据）."""
+    proc = str(info.get("proc_name") or "未知程序")
+    cls = str(info.get("class_name") or "未知窗口")
+    se = info.get("self_elevated")
+    te = info.get("target_elevated")
+    mods = ",".join(info.get("mods_down") or []) or "none"
+    tail = f" note={extra}" if extra else ""
+    _log_voice_error(
+        f"commit_diag reason={reason} proc={proc} class={cls} self_elev={se} target_elev={te} "
+        f"chars={char_len} expected={expected} sent={sent} last_err={last_err} mods={mods}{tail}"
+    )
+
+
+def _build_unicode_event_groups(text: str) -> List[List[_INPUT]]:
+    """按字符（含 UTF-16 代理对）拆分 KEYEVENTF_UNICODE 按下/抬起事件组，便于分小批稳定注入."""
+    raw_u16 = text.encode("utf-16-le")
+    units = struct.unpack(f"<{len(raw_u16) // 2}H", raw_u16)
+    groups: List[List[_INPUT]] = []
+    i = 0
+    while i < len(units):
+        u = units[i]
+        if u == 0x000D:
+            i += 1
+            continue
+        if u == 0x000A:
+            groups.append([
+                _INPUT(type=_INPUT_KEYBOARD, u=_INPUT_U(ki=_KEYBDINPUT(wVk=0x0D, wScan=0, dwFlags=0, time=0, dwExtraInfo=0))),
+                _INPUT(type=_INPUT_KEYBOARD, u=_INPUT_U(ki=_KEYBDINPUT(wVk=0x0D, wScan=0, dwFlags=_KEYEVENTF_KEYUP, time=0, dwExtraInfo=0))),
+            ])
+            i += 1
+            continue
+        if 0xD800 <= u <= 0xDBFF and i + 1 < len(units) and 0xDC00 <= units[i + 1] <= 0xDFFF:
+            u2 = units[i + 1]
+            groups.append([
+                _INPUT(type=_INPUT_KEYBOARD, u=_INPUT_U(ki=_KEYBDINPUT(wVk=0, wScan=u, dwFlags=_KEYEVENTF_UNICODE, time=0, dwExtraInfo=0))),
+                _INPUT(type=_INPUT_KEYBOARD, u=_INPUT_U(ki=_KEYBDINPUT(wVk=0, wScan=u, dwFlags=_KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP, time=0, dwExtraInfo=0))),
+                _INPUT(type=_INPUT_KEYBOARD, u=_INPUT_U(ki=_KEYBDINPUT(wVk=0, wScan=u2, dwFlags=_KEYEVENTF_UNICODE, time=0, dwExtraInfo=0))),
+                _INPUT(type=_INPUT_KEYBOARD, u=_INPUT_U(ki=_KEYBDINPUT(wVk=0, wScan=u2, dwFlags=_KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP, time=0, dwExtraInfo=0))),
+            ])
+            i += 2
+            continue
+        groups.append([
+            _INPUT(type=_INPUT_KEYBOARD, u=_INPUT_U(ki=_KEYBDINPUT(wVk=0, wScan=u, dwFlags=_KEYEVENTF_UNICODE, time=0, dwExtraInfo=0))),
+            _INPUT(type=_INPUT_KEYBOARD, u=_INPUT_U(ki=_KEYBDINPUT(wVk=0, wScan=u, dwFlags=_KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP, time=0, dwExtraInfo=0))),
+        ])
+        i += 1
+    return groups
+
+
+def type_unicode_text(text: str, return_detail: bool = False):
+    """零剪贴板高兼容文字上屏：小批次微间隔直打 + 修饰键等待 + 标准控件 WM_CHAR 兜底 + 分类诊断日志.
+
+    绝不修改或覆盖系统剪贴板（保护用户已复制的图片/富文本/文件）。
+    """
+    def _ret(ok: bool, reason: str, message: str, info: Dict[str, Any], expected: int = 0, sent: int = 0, last_err: int = 0, can_elevate: bool = False):
+        detail = {
+            "ok": ok,
+            "reason": reason,
+            "message": message,
+            "proc_name": str(info.get("display_name") or info.get("proc_name") or "未知程序"),
+            "raw_proc_name": str(info.get("proc_name") or "未知程序"),
+            "class_name": str(info.get("class_name") or "未知窗口"),
+            "expected": expected,
+            "sent": sent,
+            "last_error": last_err,
+            "can_elevate": bool(can_elevate),
+            "self_elevated": bool(info.get("self_elevated")),
+            "target_elevated": info.get("target_elevated"),
+        }
+        return detail if return_detail else ok
+
+    if not text:
+        return _ret(True, "empty", "", {})
+
+    info = _get_foreground_target_info()
+    char_len = len(text)
+    if not info.get("hwnd"):
+        _log_commit_diag("no_focus_window", info, char_len, 0, 0, 0)
+        return _ret(False, "no_focus_window", "未检测到输入焦点窗口（未改动剪贴板）", info)
+
+    if info.get("target_elevated") is True and not info.get("self_elevated"):
+        disp = str(info.get("display_name") or info.get("proc_name") or "未知程序")
+        _log_commit_diag("uipi_blocked", info, char_len, 0, 0, 5, extra=f"target_elevated_before_send title={info.get('window_title') or ''}")
+        return _ret(
+            False,
+            "uipi_blocked",
+            f"「{disp}」权限较高，系统拦截了模拟输入（未改动剪贴板）",
+            info,
+            last_err=5,
+            can_elevate=True,
+        )
+
+    wait_rounds = 0
+    while info.get("mods_down") and wait_rounds < 8:
+        time.sleep(0.02)
+        info["mods_down"] = _get_pressed_modifiers()
+        wait_rounds += 1
+    if info.get("mods_down"):
+        _log_commit_diag("modifier_held", info, char_len, 0, 0, 0, extra="sent_anyway_after_wait")
+
+    groups = _build_unicode_event_groups(text)
+    if not groups:
+        return _ret(True, "empty", "", info)
+
+    expected_total = sum(len(g) for g in groups)
+    sent_total = 0
+    last_err = 0
+    batch_chars = 6
+    for i in range(0, len(groups), batch_chars):
+        batch: List[_INPUT] = []
+        for g in groups[i : i + batch_chars]:
+            batch.extend(g)
         arr = (_INPUT * len(batch))(*batch)
-        sent = int(_user32.SendInput(len(batch), ctypes.byref(arr), ctypes.sizeof(_INPUT)))
-        total_sent += sent
-    if total_sent == 0:
-        _copy_to_clipboard_win32(text)
-        return False
-    return True
+        ctypes.set_last_error(0)
+        sent = int(_user32.SendInput(len(batch), arr, ctypes.sizeof(_INPUT)))
+        if sent < len(batch):
+            err_now = ctypes.get_last_error()
+            if err_now:
+                last_err = err_now
+        sent_total += sent
+        if i + batch_chars < len(groups):
+            time.sleep(0.0015)
+
+    if sent_total == expected_total:
+        return _ret(True, "ok", "", info, expected=expected_total, sent=sent_total, last_err=0)
+
+    if sent_total == 0:
+        if _is_standard_wm_char_class(str(info.get("class_name") or "")) and info.get("target_elevated") is not True:
+            if _try_wm_char_fallback(int(info.get("focus_hwnd") or 0), text):
+                _log_commit_diag("wm_char_fallback_ok", info, char_len, expected_total, 0, last_err)
+                return _ret(True, "wm_char_fallback_ok", "", info, expected=expected_total, sent=0, last_err=last_err)
+        if last_err == 5 and not info.get("self_elevated"):
+            _log_commit_diag("uipi_blocked", info, char_len, expected_total, 0, last_err)
+            return _ret(
+                False,
+                "uipi_blocked",
+                f"「{info['proc_name']}」权限较高，系统拦截了模拟输入（未改动剪贴板）",
+                info,
+                expected=expected_total,
+                sent=0,
+                last_err=last_err,
+                can_elevate=True,
+            )
+        if info.get("self_elevated"):
+            _log_commit_diag("kernel_or_secure_blocked", info, char_len, expected_total, 0, last_err)
+            return _ret(
+                False,
+                "kernel_or_secure_blocked",
+                f"「{info['proc_name']}」拒绝模拟输入（可能为系统安全界面或反作弊保护）",
+                info,
+                expected=expected_total,
+                sent=0,
+                last_err=last_err,
+                can_elevate=False,
+            )
+        _log_commit_diag("sendinput_blocked", info, char_len, expected_total, 0, last_err)
+        return _ret(
+            False,
+            "sendinput_blocked",
+            f"「{info['proc_name']}」未接收模拟输入，已记入诊断日志（未改动剪贴板）",
+            info,
+            expected=expected_total,
+            sent=0,
+            last_err=last_err,
+            can_elevate=False,
+        )
+
+    _log_commit_diag("partial_drop", info, char_len, expected_total, sent_total, last_err)
+    return _ret(
+        False,
+        "partial_drop",
+        f"「{info['proc_name']}」文字上屏不完整（{sent_total}/{expected_total}），已记入日志",
+        info,
+        expected=expected_total,
+        sent=sent_total,
+        last_err=last_err,
+        can_elevate=False,
+    )
 
 
 def _log_voice_error(msg: str) -> None:
@@ -531,7 +884,7 @@ def test_asr_connection(provider: Optional[str] = None) -> Tuple[bool, str]:
 
 
 # ── 原生 WinMM 16kHz 16-bit 单声道麦克风录音器（零依赖） ─────────────────────
-_winmm = ctypes.windll.winmm
+_winmm = ctypes.WinDLL("winmm", use_last_error=True)
 _WAVE_MAPPER = 0xFFFFFFFF
 _WAVE_FORMAT_PCM = 1
 _CALLBACK_NULL = 0x00000000
@@ -563,6 +916,22 @@ class _WAVEHDR(ctypes.Structure):
     ]
 
 
+class _WAVEINCAPSW(ctypes.Structure):
+    _fields_ = [
+        ("wMid", wintypes.WORD),
+        ("wPid", wintypes.WORD),
+        ("vDriverVersion", wintypes.DWORD),
+        ("szPname", wintypes.WCHAR * 32),
+        ("dwFormats", wintypes.DWORD),
+        ("wChannels", wintypes.WORD),
+        ("wReserved1", wintypes.WORD),
+    ]
+
+
+_winmm.waveInGetNumDevs.argtypes = []
+_winmm.waveInGetNumDevs.restype = wintypes.UINT
+_winmm.waveInGetDevCapsW.argtypes = [wintypes.UINT, ctypes.POINTER(_WAVEINCAPSW), wintypes.UINT]
+_winmm.waveInGetDevCapsW.restype = wintypes.UINT
 _winmm.waveInOpen.argtypes = [
     ctypes.POINTER(wintypes.HANDLE),
     wintypes.UINT,
@@ -605,19 +974,52 @@ def _pcm_rms(chunk: bytes) -> float:
     return math.sqrt(acc / (n - 1)) / 32768.0
 
 
+def list_audio_input_devices() -> List[Dict[str, Any]]:
+    """枚举当前系统所有 WinMM 录音输入设备（零第三方依赖）."""
+    devs: List[Dict[str, Any]] = []
+    try:
+        cnt = int(_winmm.waveInGetNumDevs())
+        for idx in range(max(0, cnt)):
+            caps = _WAVEINCAPSW()
+            if _winmm.waveInGetDevCapsW(idx, ctypes.byref(caps), ctypes.sizeof(_WAVEINCAPSW)) == 0:
+                name = str(caps.szPname or "").strip() or f"输入设备 {idx + 1}"
+                devs.append({"id": idx, "name": name})
+    except Exception:
+        pass
+    return devs
+
+
+def resolve_input_device_id(preferred_name: str) -> Tuple[int, str, bool]:
+    """根据设备名解析 WinMM 设备 ID；返回 (dev_id, 展示名, 是否发生了缺失回退)."""
+    want = str(preferred_name or "").strip()
+    if not want:
+        return _WAVE_MAPPER, "跟随系统默认", False
+    devs = list_audio_input_devices()
+    for d in devs:
+        if d["name"] == want:
+            return int(d["id"]), d["name"], False
+    return _WAVE_MAPPER, want, True
+
+
 class MicLevelTester:
     """供中枢语音自定义弹窗使用的轻量实时试麦监听与底噪自动校准器（停止即完全释放麦克风）."""
 
-    def __init__(self, on_rms: Callable[[float], None]) -> None:
+    def __init__(self, on_rms: Callable[[float], None], device_name: str = "") -> None:
         self._on_rms = on_rms
+        self._device_name = str(device_name or "").strip()
         self._stop_ev = threading.Event()
         self._thread: Optional[threading.Thread] = None
+
+    def set_device_name(self, device_name: str) -> None:
+        self._device_name = str(device_name or "").strip()
 
     @property
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
-    def start(self) -> bool:
+    def start(self, device_name: Optional[str] = None) -> bool:
+        if device_name is not None:
+            self._device_name = str(device_name).strip()
         if self.is_running:
             return True
         self._stop_ev.clear()
@@ -634,7 +1036,11 @@ class MicLevelTester:
         num_bufs = 4
         wfx = _WAVEFORMATEX(_WAVE_FORMAT_PCM, 1, sr, sr * 2, 2, 16, 0)
         hwi = wintypes.HANDLE()
-        if _winmm.waveInOpen(ctypes.byref(hwi), _WAVE_MAPPER, ctypes.byref(wfx), 0, 0, _CALLBACK_NULL) != 0:
+        dev_id, _, _ = resolve_input_device_id(self._device_name)
+        res = _winmm.waveInOpen(ctypes.byref(hwi), dev_id, ctypes.byref(wfx), 0, 0, _CALLBACK_NULL)
+        if res != 0 and dev_id != _WAVE_MAPPER:
+            res = _winmm.waveInOpen(ctypes.byref(hwi), _WAVE_MAPPER, ctypes.byref(wfx), 0, 0, _CALLBACK_NULL)
+        if res != 0:
             return
         raw_bufs = [ctypes.create_string_buffer(chunk_bytes) for _ in range(num_bufs)]
         hdrs = [_WAVEHDR() for _ in range(num_bufs)]
@@ -690,7 +1096,7 @@ class StreamingASRAdapter:
 
 
 class VoiceDictationController:
-    """支持「自动语音识别 (auto)」与「长文本识别 (long)」的后台非阻塞语音控制器（自适应底噪双门限 VAD + 实时声纹电平/阶段回调）."""
+    """支持「自由输入 (free)」与「点击输入 (click)」的后台非阻塞语音控制器（固定手动阈值 VAD + 实时声纹电平/阶段回调）."""
 
     def __init__(
         self,
@@ -698,11 +1104,13 @@ class VoiceDictationController:
         on_status: Optional[Callable[[str], None]] = None,
         on_level: Optional[Callable[[float], None]] = None,
         on_phase: Optional[Callable[[str, str], None]] = None,
+        on_commit_error: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> None:
         self._on_state = on_state_changed
         self._on_status = on_status
         self._on_level = on_level
         self._on_phase = on_phase
+        self._on_commit_error = on_commit_error
         self._lock = threading.Lock()
         self._stop_ev = threading.Event()
         self._active = False
@@ -832,13 +1240,20 @@ class VoiceDictationController:
 
             if committed_texts:
                 joined = "".join(committed_texts)
-                typed_ok = type_unicode_text(joined)
+                detail = type_unicode_text(joined, return_detail=True)
+                typed_ok = bool(detail.get("ok"))
                 self._emit_phase("committed", "聆听中" if self._active else "")
-                if self._on_status:
-                    if typed_ok:
+                if typed_ok:
+                    if self._on_status:
                         self._on_status(f"已上屏 {len(joined)} 字")
-                    else:
-                        self._on_status("目标窗口权限受限，文字已复制到剪贴板，按 Ctrl+V 粘贴")
+                else:
+                    if self._on_commit_error:
+                        try:
+                            self._on_commit_error(detail)
+                        except Exception:
+                            pass
+                    if self._on_status:
+                        self._on_status(str(detail.get("message") or "文字未能正常上屏（未改动剪贴板）"))
                 if self._active and still_pending == 0:
                     def _back_to_listen() -> None:
                         time.sleep(0.48)
@@ -871,9 +1286,23 @@ class VoiceDictationController:
             wBitsPerSample=16,
             cbSize=0,
         )
+        sec = load_voice_secrets()
+        pref_dev = str(sec.get("input_device_name") or "").strip()
+        dev_id, dev_label, dev_fallback = resolve_input_device_id(pref_dev)
+        if dev_fallback:
+            _log_voice_error(f"audio_device_fallback: saved='{pref_dev}' missing, using WAVE_MAPPER")
+            if self._on_status:
+                self._on_status(f"未找到音源「{pref_dev}」，已临时改用系统默认")
+
         hwi = wintypes.HANDLE()
-        res = _winmm.waveInOpen(ctypes.byref(hwi), _WAVE_MAPPER, ctypes.byref(wfx), 0, 0, _CALLBACK_NULL)
+        res = _winmm.waveInOpen(ctypes.byref(hwi), dev_id, ctypes.byref(wfx), 0, 0, _CALLBACK_NULL)
+        if res != 0 and dev_id != _WAVE_MAPPER:
+            _log_voice_error(f"audio_device_open_failed: dev='{dev_label}' id={dev_id} rc={res}, fallback WAVE_MAPPER")
+            res = _winmm.waveInOpen(ctypes.byref(hwi), _WAVE_MAPPER, ctypes.byref(wfx), 0, 0, _CALLBACK_NULL)
+            if res == 0 and self._on_status:
+                self._on_status(f"无法打开音源「{dev_label}」，已改用系统默认")
         if res != 0:
+            _log_voice_error(f"mic_open_failed: dev='{dev_label}' id={dev_id} rc={res}")
             if self._on_status:
                 self._on_status("麦克风打开失败")
             self._emit_phase("error", "麦克风打开失败")
@@ -897,15 +1326,10 @@ class VoiceDictationController:
         silence_chunks = 0
         speech_chunks = 0
 
-        sec = load_voice_secrets()
         user_vad = max(0.002, min(0.08, float(sec.get("vad_threshold", 0.012))))
         silence_cut_chunks = max(6, min(40, int(round(float(sec.get("silence_cut_sec", 1.2)) * 10))))
         # 仅在单段接近 18MB HTTP 物理极限（约 9.5 分钟连续无停顿）时透明切片，不设人工短上限
         http_safe_chunks = 5700
-
-        # 自适应底噪跟踪：自动吸收麦克风硬件底噪/AGC 增益/风扇声，防止恒定底噪高于阈值导致自由模式永不断句
-        noise_floor = user_vad * 0.6
-        recent_rms: List[float] = []
 
         last_audio_ts = time.monotonic()
         try:
@@ -919,38 +1343,21 @@ class VoiceDictationController:
                             last_audio_ts = time.monotonic()
                             data = raw_bufs[i].raw[:n]
                             rms = _pcm_rms(data)
-
-                            # 忽略开麦前几帧近乎零的硬件静音，跟踪平稳底噪（8 帧=0.8s 内波动平缓即判定为环境底噪）
-                            if rms > 0.0002:
-                                recent_rms.append(rms)
-                                if len(recent_rms) > 8:
-                                    recent_rms.pop(0)
-                                if len(recent_rms) == 8:
-                                    r_min = min(recent_rms)
-                                    r_max = max(recent_rms)
-                                    r_avg = sum(recent_rms) / 8.0
-                                    if (r_max - r_min) < max(0.008, r_avg * 0.32):
-                                        # 平稳底噪：快速贴合真实环境底噪
-                                        noise_floor = noise_floor * 0.45 + r_avg * 0.55
-                                elif not has_speech and rms < noise_floor:
-                                    noise_floor = noise_floor * 0.8 + rms * 0.2
-
-                            eff_vad = max(user_vad, min(0.15, noise_floor * 1.45 + 0.005))
-                            rel_lvl = min(1.0, max(0.0, rms - noise_floor) / max(0.025, eff_vad * 3.0))
+                            rel_lvl = min(1.0, rms / max(0.025, user_vad * 4.0))
                             self._emit_level(rel_lvl)
 
                             if mode == "click":
                                 # 点击输入模式：全量连续录制，绝不在中途停顿时截断，手动点停一次提交
                                 seg_chunks.append(data)
-                                if rms >= eff_vad:
+                                if rms >= user_vad:
                                     has_speech = True
                                     speech_chunks += 1
                                 if len(seg_chunks) >= http_safe_chunks:
                                     self._dispatch_segment_async(b"".join(seg_chunks), provider, session_id)
                                     seg_chunks.clear()
                             else:
-                                # 自由输入模式：去偏置 + 高通 + 自适应底噪稳健停顿切段，并发识别保序上屏
-                                if rms >= eff_vad:
+                                # 自由输入模式：严格按用户手动设定阈值（含弹窗自动校准写入值）稳健停顿切段
+                                if rms >= user_vad:
                                     if not has_speech:
                                         has_speech = True
                                         seg_chunks = list(pre_roll)

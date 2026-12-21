@@ -32,8 +32,12 @@
     /* 统一同色系鎏金光韵（修饰键按压 / 切换键指示 / 语音录音态全系一致） */
     --gold: #E8C97E;
     --gold-hi: #F8E2A6;
-    --gold-veil: rgba(232, 201, 126, 0.18);
-    --gold-glow: rgba(232, 201, 126, 0.42);
+    --gold-soft: rgba(232, 201, 126, 0.56);
+    --gold-veil: rgba(232, 201, 126, 0.14);
+    --gold-veil-micro: rgba(232, 201, 126, 0.075);
+    --gold-glow: rgba(232, 201, 126, 0.34);
+    --gold-micro: rgba(232, 201, 126, 0.18);
+    --gold-micro-hi: rgba(242, 214, 150, 0.30);
     --key-art-url: none;
   }
 
@@ -64,8 +68,12 @@
 
     --gold: #9E721D;
     --gold-hi: #7E5610;
-    --gold-veil: rgba(181, 143, 68, 0.18);
-    --gold-glow: rgba(168, 124, 38, 0.34);
+    --gold-soft: rgba(168, 124, 38, 0.52);
+    --gold-veil: rgba(181, 143, 68, 0.14);
+    --gold-veil-micro: rgba(181, 143, 68, 0.08);
+    --gold-glow: rgba(168, 124, 38, 0.28);
+    --gold-micro: rgba(168, 124, 38, 0.16);
+    --gold-micro-hi: rgba(168, 124, 38, 0.26);
   }
 
   * {
@@ -106,6 +114,42 @@
       inset 0 0 0 1px var(--case-rim);
     overflow: hidden;
     transition: box-shadow 120ms ease;
+  }
+  /* ── 素玄同源 1px 圆角外框对称鎏金流光（全程高清不发暗、不虚化、零数字） ── */
+  .idle-rim-svg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 18;
+    pointer-events: none;
+    overflow: visible;
+    opacity: 0;
+    transition: opacity 150ms ease-out;
+  }
+  body.is-idle-hint .idle-rim-svg {
+    opacity: 1;
+    transition: opacity 160ms ease-out;
+  }
+  .idle-rim-svg path.rim-trace {
+    fill: none;
+    stroke: #F4DCA0;
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  body.day .idle-rim-svg path.rim-trace {
+    stroke: #9C6C19;
+  }
+  .idle-rim-svg path.rim-head {
+    fill: none;
+    stroke: #FFF4CC;
+    stroke-width: 1.9;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  body.day .idle-rim-svg path.rim-head {
+    stroke: #7A4F0B;
   }
   /* 全出血无接缝底壳云纹：与所有键帽共用同一套外框原点，左右上下完整贴边延伸至最外圆角 */
   .chassis::before {
@@ -314,83 +358,53 @@
       0 0 8px var(--gold-glow) !important;
   }
 
-  /* ── B 类：状态切换键 (Caps/Fn/中英) — 正常弹起，靠右上角/底部鎏金指示灯清晰表达状态 ── */
+  /* ── B 类：状态切换键 (Caps/Fn/中英) — 正常弹起，柔和微光 + 提亮字标（无底部指示条） ── */
   .key.toggle-on {
     color: var(--gold-hi);
     box-shadow:
       0 2.5px 0 var(--k-skirt),
-      0 3px 5px rgba(0, 0, 0, 0.22),
-      inset 0 0 0 1.15px var(--gold);
+      0 3px 5px rgba(0, 0, 0, 0.16),
+      0 0 5px var(--gold-micro);
   }
   .key.toggle-on::after {
-    background: var(--gold-veil);
+    background: var(--gold-veil-micro);
   }
 
+  /* 按用户审美偏好：隐藏所有底部指示条 */
   .led {
-    position: absolute;
-    left: 50%;
-    bottom: 2.5px;
-    transform: translateX(-50%);
-    width: 16px;
-    height: 2px;
-    border-radius: 2px;
-    z-index: 3;
-    opacity: 0;
-    transition: opacity 90ms ease, width 110ms ease;
-  }
-  .key.held-latch .led,
-  .key.toggle-on .led {
-    opacity: 1;
-    width: 16px;
-    background: var(--gold);
-    box-shadow: 0 0 5px var(--gold-glow);
-  }
-  .key.held-lock .led {
-    opacity: 1;
-    width: 26px;
-    height: 2.4px;
-    background: var(--gold-hi);
-    box-shadow: 0 0 7px var(--gold-glow);
+    display: none !important;
   }
 
-  /* ── 语音录音态：100% 同色系流金光韵呼吸 + 跃动声波（零红色） ── */
+  /* ── 语音录音态：无框柔和鎏金微光（去硬描边与强扩散光晕） ── */
   @keyframes goldVoicePulse {
     0%, 100% {
       box-shadow:
         0 2.5px 0 var(--k-skirt),
-        inset 0 0 0 1.25px var(--gold),
-        0 0 5px var(--gold-glow);
+        0 0 4px var(--gold-micro);
     }
     50% {
       box-shadow:
         0 2.5px 0 var(--k-skirt),
-        inset 0 0 0 1.5px var(--gold-hi),
-        0 0 13px var(--gold-glow);
+        0 0 8px var(--gold-micro-hi);
     }
   }
   @keyframes waveBar {
-    0%, 100% { transform: scaleY(0.42); }
-    50% { transform: scaleY(1.0); }
+    0%, 100% { transform: scaleY(0.5); opacity: 0.76; }
+    50% { transform: scaleY(0.96); opacity: 1; }
   }
   .key.voice-rec {
     color: var(--gold-hi);
-    animation: goldVoicePulse 1.25s ease-in-out infinite;
+    animation: goldVoicePulse 2.4s ease-in-out infinite;
   }
   .key.voice-rec::after {
-    background: var(--gold-veil);
-  }
-  .key.voice-rec .led {
-    opacity: 1;
-    width: 22px;
-    background: var(--gold-hi);
-    box-shadow: 0 0 7px var(--gold-glow);
+    background: var(--gold-veil-micro);
   }
   .key.voice-rec svg.wave-ico rect {
     transform-origin: center;
-    animation: waveBar 0.72s ease-in-out infinite;
+    animation: waveBar 1.05s ease-in-out infinite;
   }
-  .key.voice-rec svg.wave-ico rect:nth-child(2) { animation-delay: 0.16s; }
-  .key.voice-rec svg.wave-ico rect:nth-child(3) { animation-delay: 0.32s; }
+  .key.voice-rec svg.wave-ico rect:nth-child(2) { animation-delay: 0.18s; }
+  .key.voice-rec svg.wave-ico rect:nth-child(3) { animation-delay: 0.36s; }
 
   /* ── 字标与修长退格箭头 ── */
   .lbl-wrap {
@@ -470,10 +484,16 @@
 </style>
 </head>
 <body class="night sw-brown">
-  <div class="stage">
+  <div class="stage" id="stage">
     <div class="chassis" id="chassis">
       <div class="plate" id="plate"></div>
       <canvas id="fxCanvas"></canvas>
+      <svg class="idle-rim-svg" id="idleRimSvg" aria-hidden="true">
+        <path class="rim-trace" id="rimTraceL" />
+        <path class="rim-trace" id="rimTraceR" />
+        <path class="rim-head" id="rimHeadL" />
+        <path class="rim-head" id="rimHeadR" />
+      </svg>
     </div>
   </div>
 
@@ -838,14 +858,116 @@
   const keyNodes = [];
   const plate = document.getElementById('plate');
   const chassis = document.getElementById('chassis');
+  const stage = document.getElementById('stage');
+  const idleRimSvg = document.getElementById('idleRimSvg');
+  const rimTraceL = document.getElementById('rimTraceL');
+  const rimTraceR = document.getElementById('rimTraceR');
+  const rimHeadL = document.getElementById('rimHeadL');
+  const rimHeadR = document.getElementById('rimHeadR');
+  let idleHintActive = false;
+  let idleHintRaf = 0;
+  let rimHalfLen = 0;
 
   function applyBodyClasses() {
     document.body.className =
       (curTheme === 'day' ? 'day' : 'night') +
       ' sw-' + switchType +
       (modStates.shift > 0 ? ' shift-on' : '') +
-      (dragState.dragging ? ' dragging' : '');
+      (dragState.dragging ? ' dragging' : '') +
+      (idleHintActive ? ' is-idle-hint' : '');
   }
+
+  function syncIdleRimPaths() {
+    if (!idleRimSvg || !rimTraceL || !rimTraceR) return;
+    const w = chassis.offsetWidth;
+    const h = chassis.offsetHeight;
+    if (w < 60 || h < 40) return;
+    const ins = 0.75;
+    const r = 9.2;
+    const cx = w * 0.5;
+    const lx = ins, rx = w - ins, ty = ins, by = h - ins;
+    idleRimSvg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+    const dL = `M ${cx} ${ty} H ${lx + r} A ${r} ${r} 0 0 0 ${lx} ${ty + r} V ${by - r} A ${r} ${r} 0 0 0 ${lx + r} ${by} H ${cx}`;
+    const dR = `M ${cx} ${ty} H ${rx - r} A ${r} ${r} 0 0 1 ${rx} ${ty + r} V ${by - r} A ${r} ${r} 0 0 1 ${rx - r} ${by} H ${cx}`;
+    rimTraceL.setAttribute('d', dL);
+    rimTraceR.setAttribute('d', dR);
+    rimHeadL.setAttribute('d', dL);
+    rimHeadR.setAttribute('d', dR);
+    rimHalfLen = rimTraceL.getTotalLength();
+  }
+
+  function setRimProgress(p) {
+    if (!rimHalfLen) syncIdleRimPaths();
+    if (!rimHalfLen) return;
+    const clamped = Math.max(0, Math.min(1, p));
+    const headLen = Math.min(46, rimHalfLen * 0.14);
+    // 已走过的纤细鎏金尾线（轻微保留清晰金属边质感）
+    const drawn = rimHalfLen * clamped;
+    const tailLen = Math.min(drawn, rimHalfLen * 0.48);
+    const tailOffset = -(drawn - tailLen);
+    for (const el of [rimTraceL, rimTraceR]) {
+      el.style.strokeDasharray = `${tailLen.toFixed(1)} ${(rimHalfLen + 20).toFixed(1)}`;
+      el.style.strokeDashoffset = tailOffset.toFixed(1);
+    }
+    // 亮金流星尖端（沿左右外框对称滑向底边正中汇合）
+    const curHead = Math.min(headLen, Math.max(6, drawn));
+    const headOffset = -(drawn - curHead);
+    for (const el of [rimHeadL, rimHeadR]) {
+      el.style.strokeDasharray = `${curHead.toFixed(1)} ${(rimHalfLen + 20).toFixed(1)}`;
+      el.style.strokeDashoffset = headOffset.toFixed(1);
+    }
+  }
+
+  function startIdleHint(durMs) {
+    const ms = Math.max(400, Number(durMs) || 1500);
+    if (idleHintRaf) {
+      cancelAnimationFrame(idleHintRaf);
+      idleHintRaf = 0;
+    }
+    syncIdleRimPaths();
+    idleHintActive = true;
+    applyBodyClasses();
+    const t0 = performance.now();
+    const step = (now) => {
+      if (!idleHintActive) {
+        idleHintRaf = 0;
+        return;
+      }
+      const raw = Math.min(1, (now - t0) / ms);
+      // 柔和对称推进，抵达底边正中时顺势衔接卷轴收起
+      const eased = raw < 0.5 ? 2 * raw * raw : 1 - Math.pow(-2 * raw + 2, 2) / 2;
+      setRimProgress(eased);
+      if (raw < 1) {
+        idleHintRaf = requestAnimationFrame(step);
+      } else {
+        idleHintRaf = 0;
+      }
+    };
+    setRimProgress(0);
+    idleHintRaf = requestAnimationFrame(step);
+  }
+
+  function cancelIdleHint() {
+    if (idleHintRaf) {
+      cancelAnimationFrame(idleHintRaf);
+      idleHintRaf = 0;
+    }
+    if (!idleHintActive) return;
+    idleHintActive = false;
+    applyBodyClasses();
+  }
+
+  function notifyHostActivity() {
+    if (bridge && bridge.notifyActivity) bridge.notifyActivity();
+  }
+
+  stage.addEventListener('pointerenter', () => {
+    cancelIdleHint();
+    if (bridge && bridge.setHovered) bridge.setHovered(true);
+  });
+  stage.addEventListener('pointerleave', () => {
+    if (bridge && bridge.setHovered) bridge.setHovered(false);
+  });
 
   /* ── 3. 全域防误触按住拖动 + 精准短点打字意图分流 ── */
   const DRAG_DIST_PX = 7;
@@ -864,6 +986,7 @@
   function enterDragMode() {
     if (dragState.dragging) return;
     dragState.dragging = true;
+    if (bridge && bridge.setDragging) bridge.setDragging(true);
     if (dragState.targetKey) {
       dragState.targetKey.classList.remove('down');
       dragState.targetKey = null;
@@ -873,6 +996,7 @@
 
   chassis.addEventListener('pointerdown', (e) => {
     if (e.button !== 0) return;
+    notifyHostActivity();
     const k = e.target.closest('.key');
     dragState.active = true;
     dragState.dragging = false;
@@ -935,6 +1059,8 @@
     dragState.active = false;
     dragState.dragging = false;
     dragState.targetKey = null;
+    if (bridge && bridge.setDragging) bridge.setDragging(false);
+    notifyHostActivity();
 
     if (k) {
       k.classList.remove('down');
@@ -995,24 +1121,36 @@
     plate.appendChild(rowEl);
   });
 
-  /* ── 5. 全出血无缝画卷 1:1 UV 映射（与外框 104% 居中铺满对齐，左右上下彻底无空隙） ── */
+  /* ── 5. 全出血无缝画卷 1:1 UV 映射（使用未受 transform 缩放影响的真实布局坐标，彻底杜绝收缩展开错乱） ── */
+  function _offsetInsideChassis(el) {
+    let x = 0, y = 0;
+    let cur = el;
+    while (cur && cur !== chassis) {
+      x += cur.offsetLeft || 0;
+      y += cur.offsetTop || 0;
+      cur = cur.offsetParent;
+    }
+    return { x, y };
+  }
   function syncKeycapArtworkUV() {
-    const cr = chassis.getBoundingClientRect();
-    if (cr.width < 10 || cr.height < 10) return;
-    const aw = cr.width * 1.04;
-    const ah = cr.height * 1.04;
-    const padX = (aw - cr.width) * 0.5;
-    const padY = (ah - cr.height) * 0.5;
+    const cw = chassis.offsetWidth;
+    const ch = chassis.offsetHeight;
+    if (cw < 200 || ch < 80) return;
+    const aw = cw * 1.04;
+    const ah = ch * 1.04;
+    const padX = (aw - cw) * 0.5;
+    const padY = (ah - ch) * 0.5;
     for (const k of keyNodes) {
-      const kr = k.getBoundingClientRect();
-      const ox = kr.left - cr.left + padX;
-      const oy = kr.top - cr.top + padY;
+      const pos = _offsetInsideChassis(k);
+      const ox = pos.x + padX;
+      const oy = pos.y + padY;
       k.style.setProperty('--art-w', aw.toFixed(1) + 'px');
       k.style.setProperty('--art-h', ah.toFixed(1) + 'px');
       k.style.setProperty('--art-x', (-ox).toFixed(1) + 'px');
       k.style.setProperty('--art-y', (-oy).toFixed(1) + 'px');
     }
     resizeFxCanvas();
+    syncIdleRimPaths();
   }
   window.addEventListener('resize', syncKeycapArtworkUV);
   requestAnimationFrame(syncKeycapArtworkUV);
@@ -1148,6 +1286,8 @@
   window.__setCaps = (on) => { modStates.caps = on ? 2 : 0; syncVisuals(); };
   window.__setLang = (isZh) => { zhMode = !!isZh; syncVisuals(); };
   window.__setVoice = (on) => { voiceActive = !!on; syncVisuals(); };
+  window.__startIdleHint = startIdleHint;
+  window.__cancelIdleHint = cancelIdleHint;
 
   if (typeof QWebChannel !== 'undefined' && window.qt && window.qt.webChannelTransport) {
     new QWebChannel(qt.webChannelTransport, (ch) => {

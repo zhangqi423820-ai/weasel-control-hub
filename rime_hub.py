@@ -39,6 +39,7 @@ from rime_voice import (
     ASR_PRESET_MAP,
     MicLevelTester,
     get_provider_key_presets,
+    list_audio_input_devices,
     load_voice_secrets,
     save_voice_secrets,
     test_asr_connection,
@@ -201,6 +202,7 @@ DEFAULT_STATE = {
     "kb_hover_snd": "silk",
     "kb_fx": "off",
     "kb_scale_pct": 100,
+    "kb_auto_collapse_sec": 3,
     "voice_provider": "moss",
     "voice_mode": "free",
     "autostart": True,
@@ -280,6 +282,11 @@ def load_state() -> Dict:
         st["kb_scale_pct"] = 50 + int(round((sc - 50) / 5.0)) * 5
     except Exception:
         st["kb_scale_pct"] = 100
+    try:
+        ac = int(st.get("kb_auto_collapse_sec", 3))
+        st["kb_auto_collapse_sec"] = 0 if ac <= 0 else max(3, min(60, ac))
+    except Exception:
+        st["kb_auto_collapse_sec"] = 3
     return st
 
 
@@ -899,7 +906,19 @@ class AgyDropdownButton(QPushButton):
 
     def _sync_text(self) -> None:
         lbl = next((l for v, l in self._options if v == self._value), str(self._value))
-        self.setText(f"   {lbl}")
+        max_w = max(80, self.width() - 36) if self.width() > 60 else 220
+        disp = self.fontMetrics().elidedText(lbl, Qt.TextElideMode.ElideRight, max_w)
+        self.setText(f"   {disp}")
+        self.setToolTip(lbl)
+
+    def set_options(self, options: List[Tuple[str, str]], current_val) -> None:
+        self._options = list(options)
+        self._value = current_val
+        self._sync_text()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_text()
 
     def apply_style(self, pal: Dict, ui_font: str) -> None:
         self._pal = pal
@@ -1378,7 +1397,8 @@ class VoiceSettingsDialog(QDialog):
         self._labels: List[QLabel] = []
         self._val_labels: List[QLabel] = []
         self._ink_sliders: List[InkBrushSlider] = []
-        self._mic_tester = MicLevelTester(lambda r: self.rms_ready.emit(r))
+        self._selected_device = str(self._sec.get("input_device_name") or "").strip()
+        self._mic_tester = MicLevelTester(lambda r: self.rms_ready.emit(r), device_name=self._selected_device)
         self._calibrating = False
         self._calib_samples: List[float] = []
         self._calib_timer = QTimer(self)
@@ -1561,6 +1581,25 @@ class VoiceSettingsDialog(QDialog):
         # 分区二：实时试麦与断句习惯
         self._add_sec(root, "实时试麦与断句习惯")
 
+        dev_row = QHBoxLayout()
+        dev_row.setSpacing(6)
+        dev_ico = SvgIconWidget("voice_mic", 14)
+        dev_lbl = QLabel("输入音源")
+        dev_lbl.setFixedWidth(64)
+        self._row_icons.append(dev_ico)
+        self._labels.append(dev_lbl)
+        self.dev_combo = AgyDropdownButton(self._build_input_device_options(), self._selected_device, self._on_input_device_changed)
+        self.dev_combo.setMinimumWidth(0)
+        self.dev_refresh_btn = QPushButton("刷新")
+        self.dev_refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.dev_refresh_btn.setFixedSize(48, 28)
+        self.dev_refresh_btn.clicked.connect(self._refresh_input_devices)
+        dev_row.addWidget(dev_ico)
+        dev_row.addWidget(dev_lbl)
+        dev_row.addWidget(self.dev_combo, 1)
+        dev_row.addWidget(self.dev_refresh_btn)
+        root.addLayout(dev_row)
+
         meter_row = QHBoxLayout()
         meter_row.setSpacing(8)
         self.mic_meter = MicMeterWidget()
@@ -1636,6 +1675,46 @@ class VoiceSettingsDialog(QDialog):
         btn_row.addWidget(self.save_btn, 1)
         root.addLayout(btn_row)
 
+    def _build_input_device_options(self) -> List[Tuple[str, str]]:
+        opts: List[Tuple[str, str]] = [("", "跟随系统默认")]
+        found_saved = (self._selected_device == "")
+        for d in list_audio_input_devices():
+            nm = str(d.get("name") or "").strip()
+            if nm and not any(v == nm for v, _ in opts):
+                opts.append((nm, nm))
+                if nm == self._selected_device:
+                    found_saved = True
+        if not found_saved and self._selected_device:
+            opts.append((self._selected_device, f"{self._selected_device}（未连接）"))
+        return opts
+
+    def _refresh_input_devices(self) -> None:
+        opts = self._build_input_device_options()
+        self.dev_combo.set_options(opts, self._selected_device)
+        count = max(0, len(opts) - 1)
+        self.status_lbl.setText(f"已刷新输入音源列表，共检测到 {count} 个设备")
+
+    def _on_input_device_changed(self, dev_name: str) -> None:
+        self._selected_device = str(dev_name or "").strip()
+        self._mic_tester.set_device_name(self._selected_device)
+        label = self._selected_device or "跟随系统默认"
+        if self._mic_tester.is_running:
+            self._mic_tester.stop()
+            QTimer.singleShot(90, lambda: self._restart_mic_tester_for_device(label, 5))
+        else:
+            self.status_lbl.setText(f"已选择音源：{label}（点保存设置后正式生效）")
+
+    def _restart_mic_tester_for_device(self, label: str, retries: int = 5) -> None:
+        if not self.isVisible():
+            return
+        if self._mic_tester.is_running and retries > 0:
+            QTimer.singleShot(70, lambda: self._restart_mic_tester_for_device(label, retries - 1))
+            return
+        self._mic_tester.start(device_name=self._selected_device)
+        self.mic_meter.set_active(True)
+        self.mic_test_btn.setText("停止试麦")
+        self.status_lbl.setText(f"已切换试麦音源：{label}")
+
     def _stop_mic_tester(self) -> None:
         self._calibrating = False
         self._calib_timer.stop()
@@ -1650,7 +1729,7 @@ class VoiceSettingsDialog(QDialog):
             self._stop_mic_tester()
             self.status_lbl.setText("已停止试麦并释放麦克风")
             return
-        self._mic_tester.start()
+        self._mic_tester.start(device_name=self._selected_device)
         self.mic_meter.set_active(True)
         self.mic_test_btn.setText("停止试麦")
         self.status_lbl.setText("正在试麦：请正常说话观察能量条是否稳定跨过金线")
@@ -1660,7 +1739,7 @@ class VoiceSettingsDialog(QDialog):
         self._calibrating = True
         self.calib_btn.setEnabled(False)
         if not self._mic_tester.is_running:
-            self._mic_tester.start()
+            self._mic_tester.start(device_name=self._selected_device)
             self.mic_meter.set_active(True)
             self.mic_test_btn.setText("停止试麦")
         self.status_lbl.setText("请保持安静 1.5 秒，正在自动测量环境底噪...")
@@ -1670,7 +1749,7 @@ class VoiceSettingsDialog(QDialog):
         self._calibrating = False
         self.calib_btn.setEnabled(True)
         if not self._calib_samples:
-            self.status_lbl.setText("未采到麦克风信号，请检查系统默认输入设备")
+            self.status_lbl.setText("未采到麦克风信号，请检查所选输入音源")
             return
         avg_r = sum(self._calib_samples) / float(len(self._calib_samples))
         max_r = max(self._calib_samples)
@@ -1822,6 +1901,7 @@ class VoiceSettingsDialog(QDialog):
         sec["vad_threshold"] = round(self.vad_sl.value() / 1000.0, 4)
         sec["silence_cut_sec"] = round(self.sil_cut_sl.value() / 10.0, 2)
         sec["hotwords"] = self.hotwords_edit.text().strip()
+        sec["input_device_name"] = self._selected_device
         sec["auto_punct"] = True
         save_voice_secrets(sec)
 
@@ -1897,6 +1977,8 @@ class VoiceSettingsDialog(QDialog):
         self.del_preset_btn.setStyleSheet(btn_sub)
         self._style_preset_pills()
         self.eye_btn.setStyleSheet(btn_sub)
+        self.dev_combo.apply_style(p, f)
+        self.dev_refresh_btn.setStyleSheet(btn_sub)
         self.mic_test_btn.setStyleSheet(btn_sub)
         self.calib_btn.setStyleSheet(btn_sub)
         self.test_btn.setStyleSheet(btn_sub)
@@ -2813,6 +2895,12 @@ class RimeHubWindow(QWidget):
             lambda v: self._set_kb_state("kb_scale_pct", int(v)),
             step_size=5, show_ticks=True,
         )
+        self.kb_collapse_sl, self.kb_collapse_val = self._add_slider_row(
+            bl, "dock", "自动收缩", 0, 60, int(self.state.get("kb_auto_collapse_sec", 3)), "秒",
+            lambda v: self._set_kb_state("kb_auto_collapse_sec", 0 if int(v) < 3 else int(v)),
+            step_size=1, show_ticks=False,
+            fmt=lambda v: "关闭" if int(v) < 3 else f"{int(v)}秒",
+        )
         self.voice_dd = self._add_dropdown_row(
             bl, "voice_mic", "语音接口",
             [
@@ -2940,7 +3028,7 @@ class RimeHubWindow(QWidget):
 
     def _add_slider_row(
         self, parent_layout, ico_name, title, lo, hi, current, suffix, callback,
-        step_size: int = 1, show_ticks: bool = False,
+        step_size: int = 1, show_ticks: bool = False, fmt=None,
     ):
         row = QHBoxLayout()
         row.setSpacing(6)
@@ -2950,10 +3038,11 @@ class RimeHubWindow(QWidget):
         sl = InkBrushSlider(step_size=step_size, show_ticks=show_ticks)
         sl.setRange(lo, hi)
         sl.setValue(int(current))
-        vl = QLabel(f"{current}{suffix}")
+        _fmt = fmt if fmt is not None else (lambda v, s=suffix: f"{v}{s}")
+        vl = QLabel(_fmt(current))
         vl.setFixedWidth(42)
         vl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        sl.valueChanged.connect(lambda v, l=vl, s=suffix, fn=callback: (l.setText(f"{v}{s}"), fn(v)))
+        sl.valueChanged.connect(lambda v, l=vl, f=_fmt, fn=callback: (l.setText(f(v)), fn(v)))
         row.addWidget(iw)
         row.addWidget(tl)
         row.addWidget(sl, 1)
@@ -3058,6 +3147,10 @@ class RimeHubWindow(QWidget):
         elif key == "kb_scale_pct":
             notify_kb_setting(f"scale:{val}")
             self.foot_lbl.setText(f"已调整软键盘大小 · {val}%")
+        elif key == "kb_auto_collapse_sec":
+            sec = 0 if int(val) <= 0 else max(3, min(60, int(val)))
+            notify_kb_setting(f"auto_collapse:{sec}")
+            self.foot_lbl.setText("已关闭软键盘自动收缩" if sec <= 0 else f"软键盘空闲自动收缩 · {sec}秒")
         elif key == "voice_provider":
             names = {
                 "moss": "MOSS 模思语音",

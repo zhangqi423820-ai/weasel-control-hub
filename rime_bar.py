@@ -21,6 +21,7 @@ import os
 import struct
 import subprocess
 import sys
+import threading
 import time
 import wave
 import winreg
@@ -64,13 +65,220 @@ from PySide6.QtWidgets import (
     QApplication,
     QGridLayout,
     QHBoxLayout,
+    QLabel,
     QMenu,
+    QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
 from rime_icons import draw_rime_svg
-from rime_voice import VoiceDictationController
+from rime_voice import VoiceDictationController, is_current_process_elevated
+
+# ── 小狼毫真实中英文状态探测 + 被动只读 Shift/Caps 监听（零按键拦截、独立线程） ──
+_user32_ime = ctypes.WinDLL("user32", use_last_error=True)
+_kernel32_ime = ctypes.WinDLL("kernel32", use_last_error=True)
+_imm32 = ctypes.WinDLL("imm32", use_last_error=True)
+
+_WM_IME_CONTROL = 0x0283
+_IMC_GETCONVERSIONMODE = 0x0001
+_IMC_GETOPENSTATUS = 0x0005
+_IME_CMODE_NATIVE = 0x0001
+_SMTO_ABORTIFHUNG = 0x0002
+
+_WH_KEYBOARD_LL = 13
+_WM_KEYDOWN = 0x0100
+_WM_KEYUP = 0x0101
+_WM_SYSKEYDOWN = 0x0104
+_WM_SYSKEYUP = 0x0105
+_WM_QUIT = 0x0012
+_LLKHF_INJECTED = 0x0010
+
+
+class _KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("vkCode", wintypes.DWORD),
+        ("scanCode", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _IME_MSG(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", wintypes.HWND),
+        ("message", wintypes.UINT),
+        ("wParam", wintypes.WPARAM),
+        ("lParam", wintypes.LPARAM),
+        ("time", wintypes.DWORD),
+        ("pt", wintypes.POINT),
+    ]
+
+
+_HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+
+_user32_ime.GetForegroundWindow.argtypes = []
+_user32_ime.GetForegroundWindow.restype = wintypes.HWND
+_user32_ime.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+_user32_ime.GetWindowThreadProcessId.restype = wintypes.DWORD
+_user32_ime.GetKeyboardLayout.argtypes = [wintypes.DWORD]
+_user32_ime.GetKeyboardLayout.restype = wintypes.HKL
+_user32_ime.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+_user32_ime.GetClassNameW.restype = ctypes.c_int
+_user32_ime.SendMessageTimeoutW.argtypes = [
+    wintypes.HWND,
+    wintypes.UINT,
+    wintypes.WPARAM,
+    wintypes.LPARAM,
+    wintypes.UINT,
+    wintypes.UINT,
+    ctypes.POINTER(ctypes.c_size_t),
+]
+_user32_ime.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+_user32_ime.SetWindowsHookExW.argtypes = [ctypes.c_int, _HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
+_user32_ime.SetWindowsHookExW.restype = wintypes.HHOOK
+_user32_ime.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+_user32_ime.CallNextHookEx.restype = ctypes.c_ssize_t
+_user32_ime.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
+_user32_ime.UnhookWindowsHookEx.restype = wintypes.BOOL
+_user32_ime.GetMessageW.argtypes = [ctypes.POINTER(_IME_MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+_user32_ime.GetMessageW.restype = wintypes.BOOL
+_user32_ime.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+_user32_ime.PostThreadMessageW.restype = wintypes.BOOL
+_kernel32_ime.GetCurrentThreadId.argtypes = []
+_kernel32_ime.GetCurrentThreadId.restype = wintypes.DWORD
+_imm32.ImmGetDefaultIMEWnd.argtypes = [wintypes.HWND]
+_imm32.ImmGetDefaultIMEWnd.restype = wintypes.HWND
+
+
+def _query_foreground_ime_state(skip_pid: int = 0) -> Tuple[Optional[bool], str, bool]:
+    """查询当前前台窗口的真实中英文状态.
+
+    返回 (is_zh 或 None表示未知, 前台窗口类名, 是否中文键盘布局).
+    """
+    try:
+        fg = _user32_ime.GetForegroundWindow()
+        if not fg:
+            return None, "", False
+        pid_val = wintypes.DWORD(0)
+        tid = int(_user32_ime.GetWindowThreadProcessId(fg, ctypes.byref(pid_val)))
+        if skip_pid and int(pid_val.value) == skip_pid:
+            return None, "", False
+        cls_buf = ctypes.create_unicode_buffer(128)
+        n = int(_user32_ime.GetClassNameW(fg, cls_buf, 128))
+        cls_name = cls_buf.value[:n] if n > 0 else ""
+        hkl = int(_user32_ime.GetKeyboardLayout(tid) or 0)
+        is_zh_layout = ((hkl & 0xFF) == 0x04) if hkl else False
+        if hkl and not is_zh_layout:
+            return False, cls_name, False
+        ime_wnd = _imm32.ImmGetDefaultIMEWnd(fg)
+        if not ime_wnd:
+            return None, cls_name, is_zh_layout
+        open_res = ctypes.c_size_t(0)
+        ok_open = _user32_ime.SendMessageTimeoutW(
+            ime_wnd, _WM_IME_CONTROL, _IMC_GETOPENSTATUS, 0, _SMTO_ABORTIFHUNG, 40, ctypes.byref(open_res)
+        )
+        if not ok_open:
+            return None, cls_name, is_zh_layout
+        if not open_res.value:
+            return False, cls_name, is_zh_layout
+        conv_res = ctypes.c_size_t(0)
+        ok_conv = _user32_ime.SendMessageTimeoutW(
+            ime_wnd, _WM_IME_CONTROL, _IMC_GETCONVERSIONMODE, 0, _SMTO_ABORTIFHUNG, 40, ctypes.byref(conv_res)
+        )
+        if not ok_conv:
+            return None, cls_name, is_zh_layout
+        return bool(conv_res.value & _IME_CMODE_NATIVE), cls_name, is_zh_layout
+    except Exception:
+        return None, "", False
+
+
+class _ShiftKeyWatcher:
+    """独立线程被动只读监听物理键盘的单独 Shift / Caps Lock 轻按，绝不拦截或延迟按键."""
+
+    def __init__(self, on_lang_key_tap: Callable[[str], None]) -> None:
+        self._on_tap = on_lang_key_tap
+        self._thread: Optional[threading.Thread] = None
+        self._thread_id: int = 0
+        self._hook_handle = None
+        self._cb_ref = None
+        self._stop_ev = threading.Event()
+        self._shift_down_ts: float = 0.0
+        self._shift_down_vk: int = 0
+        self._shift_combo_used: bool = False
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_ev.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_ev.set()
+        tid = self._thread_id
+        if tid:
+            try:
+                _user32_ime.PostThreadMessageW(tid, _WM_QUIT, 0, 0)
+            except Exception:
+                pass
+
+    def _run(self) -> None:
+        self._thread_id = int(_kernel32_ime.GetCurrentThreadId())
+
+        def _proc(nCode: int, wParam: int, lParam: int) -> int:
+            try:
+                if nCode >= 0 and lParam:
+                    kb = ctypes.cast(lParam, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
+                    # 忽略程序自身 send_vk_tap 注入的按键事件，避免和按钮切换重复计数
+                    if not (kb.flags & _LLKHF_INJECTED):
+                        vk = int(kb.vkCode)
+                        is_down = wParam in (_WM_KEYDOWN, _WM_SYSKEYDOWN)
+                        is_up = wParam in (_WM_KEYUP, _WM_SYSKEYUP)
+                        if vk in (0xA0, 0xA1, 0x10):
+                            if is_down:
+                                if not self._shift_down_vk:
+                                    self._shift_down_vk = vk
+                                    self._shift_down_ts = time.monotonic()
+                                    self._shift_combo_used = False
+                            elif is_up:
+                                if self._shift_down_vk:
+                                    held = time.monotonic() - self._shift_down_ts
+                                    alone = (not self._shift_combo_used) and held <= 0.45
+                                    self._shift_down_vk = 0
+                                    self._shift_combo_used = False
+                                    if alone:
+                                        self._on_tap("shift")
+                        elif vk == 0x14:
+                            if is_down and self._shift_down_vk:
+                                self._shift_combo_used = True
+                            elif is_up:
+                                self._on_tap("caps")
+                        elif is_down and self._shift_down_vk:
+                            self._shift_combo_used = True
+            except Exception:
+                pass
+            return int(_user32_ime.CallNextHookEx(self._hook_handle, nCode, wParam, lParam))
+
+        self._cb_ref = _HOOKPROC(_proc)
+        self._hook_handle = _user32_ime.SetWindowsHookExW(_WH_KEYBOARD_LL, self._cb_ref, None, 0)
+        if not self._hook_handle:
+            return
+        msg = _IME_MSG()
+        try:
+            while not self._stop_ev.is_set():
+                ret = int(_user32_ime.GetMessageW(ctypes.byref(msg), None, 0, 0))
+                if ret <= 0:
+                    break
+        finally:
+            try:
+                if self._hook_handle:
+                    _user32_ime.UnhookWindowsHookEx(self._hook_handle)
+            except Exception:
+                pass
+            self._hook_handle = None
+            self._thread_id = 0
 
 RIME_DIR = Path(__file__).resolve().parent
 HUB_CFG = RIME_DIR / "hub_state.json"
@@ -1251,6 +1459,67 @@ class _SvgMiniWidget(QWidget):
         draw_rime_svg(p, self._svg_name, QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0), self._color)
 
 
+def _draw_micro_glow_pill(
+    p: QPainter,
+    rect: QRectF,
+    radius: float,
+    dn: str,
+    active: bool,
+    hovered: bool,
+    pressed: bool = False,
+    pulse: float = 0.0,
+    hover_progress: float = 0.0,
+) -> None:
+    """无框纯柔光开关光效（日/夜双态独立精调）：彻底去掉矩形边框与底框，仅以自然消散的径向微光表达激活态。"""
+    is_day = (dn == "day")
+    g_core = QColor("#C6932E" if is_day else "#F0D185")
+    t_pulse = max(0.0, min(1.0, float(pulse)))
+
+    if active:
+        cx, cy = rect.center().x(), rect.center().y()
+        grad_r = min(rect.width(), rect.height()) * 0.62
+        grad = QRadialGradient(cx, cy, grad_r)
+        # 中心轻盈泛金，平滑消散到 0（绝对无边框、无硬轮廓）
+        c0 = QColor(g_core)
+        c0.setAlpha(int((56 if is_day else 52) + 22 * t_pulse + (12 if hovered else 0)))
+        c1 = QColor(g_core)
+        c1.setAlpha(int((24 if is_day else 22) + 10 * t_pulse))
+        c2 = QColor(g_core)
+        c2.setAlpha(0)
+        grad.setColorAt(0.0, c0)
+        grad.setColorAt(0.55, c1)
+        grad.setColorAt(1.0, c2)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(grad)
+        p.drawEllipse(QPointF(cx, cy), grad_r, grad_r)
+    elif pressed or hovered:
+        cx, cy = rect.center().x(), rect.center().y()
+        grad_r = min(rect.width(), rect.height()) * 0.56
+        grad = QRadialGradient(cx, cy, grad_r)
+        c0 = QColor(g_core)
+        c0.setAlpha(int((42 if pressed else 26) if is_day else (38 if pressed else 24)))
+        c1 = QColor(g_core)
+        c1.setAlpha(0)
+        grad.setColorAt(0.0, c0)
+        grad.setColorAt(1.0, c1)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(grad)
+        p.drawEllipse(QPointF(cx, cy), grad_r, grad_r)
+
+    # 悬停触发等待期间（0.7s）用轻柔圆形微光环指示进度，触发后即消散
+    hp = max(0.0, min(1.0, float(hover_progress)))
+    if hp > 0.02:
+        cx, cy = rect.center().x(), rect.center().y()
+        ring_r = min(rect.width(), rect.height()) * 0.48
+        arc_rect = QRectF(cx - ring_r, cy - ring_r, ring_r * 2.0, ring_r * 2.0)
+        arc_c = QColor("#B9892C" if is_day else "#F2DAA0")
+        arc_c.setAlpha(int(95 + 100 * hp))
+        pen = QPen(arc_c, 1.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(pen)
+        p.drawArc(arc_rect, 90 * 16, int(-hp * 360 * 16))
+
+
 class _SvgActionBtn(QWidget):
     """支持全区域按住拖动防误触（移动 >= 6px 或按住 >= 260ms 自动切拖动）与同色流金激活态。"""
 
@@ -1370,22 +1639,25 @@ class _SvgActionBtn(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         tk = THEME_TOKENS[self._dn]
-        rect = QRectF(1.0, 1.5, self.width() - 2.0, self.height() - 3.0)
-        if self._active:
-            p.setPen(QPen(QColor(tk["border_hi"] if self._dn == "night" else tk["border"]), 1.0))
-            p.setBrush(QColor(*tk["press_pill"]))
-            p.drawRoundedRect(rect, 6.5, 6.5)
-        elif self._pressed:
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(*tk["press_pill"]))
-            p.drawRoundedRect(rect, 6.5, 6.5)
-        elif self._hovered:
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(*tk["hover_pill"]))
-            p.drawRoundedRect(rect, 6.5, 6.5)
+        rect = QRectF(1.5, 2.0, self.width() - 3.0, self.height() - 4.0)
+        is_voice_on = (self._active and self._svg_name == "voice_wave" and self._bar is not None)
+        pulse = 0.0
+        if is_voice_on:
+            tick = int(getattr(self._bar, "_dock_voice_tick", 0))
+            pulse = 0.5 + 0.5 * math.sin(tick * 0.14)
+        _draw_micro_glow_pill(
+            p,
+            rect,
+            radius=6.5,
+            dn=self._dn,
+            active=self._active,
+            hovered=self._hovered,
+            pressed=self._pressed,
+            pulse=pulse,
+        )
 
         if self._active:
-            col = tk["icon_hover"] if self._dn == "night" else tk["accent"]
+            col = "#8B6016" if self._dn == "day" else "#F2DAA0"
         else:
             col = tk["icon_hover"] if (self._hovered or self._pressed) else tk["icon"]
         s = float(self._icon_size)
@@ -2405,12 +2677,154 @@ class VoiceToastPopup(QWidget):
         p.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self._msg)
 
 
+class ElevationConfirmPopup(QWidget):
+    """素玄·国潮鎏金无边框提权确认小弹窗（仅在管理员窗口拦截模拟输入时按需弹出）."""
+
+    def __init__(self, dn: str, proc_name: str, on_confirm: Callable[[], None], on_dismiss: Callable[[], None]) -> None:
+        super().__init__(None)
+        self._dn = dn if dn in ("day", "night") else "night"
+        self._proc_name = proc_name or "目标软件"
+        self._on_confirm = on_confirm
+        self._on_dismiss = on_dismiss
+        self._drag_pos: Optional[QPoint] = None
+        self._bg_pix: Optional[QPixmap] = None
+
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFixedWidth(364)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 15, 18, 15)
+        root.setSpacing(10)
+
+        head = QHBoxLayout()
+        head.setSpacing(7)
+        ico = _SvgMiniWidget("wolf_brush", 16, self)
+        self._ico = ico
+        self._title_lbl = QLabel("需要更高权限才能直接上屏")
+        head.addWidget(ico)
+        head.addWidget(self._title_lbl, 1)
+        root.addLayout(head)
+
+        self._body_lbl = QLabel(
+            f"检测到「{self._proc_name}」以管理员身份运行，Windows 会拦截普通权限的模拟输入。\n\n"
+            "点击「以管理员重启」后，将弹出一次系统权限确认框；重启完成即可让语音听写与软键盘直接打字进去，全程不会改动你的剪贴板。"
+        )
+        self._body_lbl.setWordWrap(True)
+        root.addWidget(self._body_lbl)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(10)
+        self._cancel_btn = QPushButton("暂不提示")
+        self._cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._cancel_btn.setFixedHeight(30)
+        self._cancel_btn.clicked.connect(self._handle_dismiss)
+
+        self._ok_btn = QPushButton("以管理员重启")
+        self._ok_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._ok_btn.setFixedHeight(30)
+        self._ok_btn.clicked.connect(self._handle_confirm)
+
+        btn_row.addWidget(self._cancel_btn, 1)
+        btn_row.addWidget(self._ok_btn, 1)
+        root.addLayout(btn_row)
+
+        self.set_theme(self._dn)
+        self.adjustSize()
+        scr = QApplication.primaryScreen()
+        if scr:
+            av = scr.availableGeometry()
+            self.move(av.center().x() - self.width() // 2, av.center().y() - self.height() // 2)
+
+    def _handle_dismiss(self) -> None:
+        self.hide()
+        if self._on_dismiss:
+            self._on_dismiss()
+
+    def _handle_confirm(self) -> None:
+        self.hide()
+        if self._on_confirm:
+            self._on_confirm()
+
+    def set_theme(self, dn: str) -> None:
+        self._dn = dn if dn in ("day", "night") else "night"
+        tk = THEME_TOKENS[self._dn]
+        is_day = (self._dn == "day")
+        gold = "#9E7229" if is_day else "#DFB970"
+        fg = tk.get("key_fg", tk["icon"])
+        fg_soft = "#5D5242" if is_day else "#B8AC97"
+        surf = "rgba(255, 252, 246, 0.85)" if is_day else "rgba(38, 35, 31, 0.86)"
+        surf_hi = "rgba(244, 232, 208, 0.95)" if is_day else "rgba(62, 54, 42, 0.95)"
+        line_soft = "rgba(158, 114, 41, 0.35)" if is_day else "rgba(223, 185, 112, 0.32)"
+        line_hi = "rgba(158, 114, 41, 0.72)" if is_day else "rgba(223, 185, 112, 0.76)"
+        self._bg_pix = None
+        self._ico.set_color(gold)
+        self._title_lbl.setStyleSheet(f"color: {gold}; font-size: 13px; font-weight: bold; background: transparent;")
+        self._body_lbl.setStyleSheet(f"color: {fg_soft}; font-size: 11.5px; line-height: 1.5; background: transparent;")
+        self._cancel_btn.setStyleSheet(
+            f"QPushButton {{ background: {surf}; color: {fg}; border: 1px solid {line_soft}; border-radius: 6px; font-size: 11.5px; }}"
+            f"QPushButton:hover {{ border-color: {line_hi}; color: {gold}; background: {surf_hi}; }}"
+        )
+        self._ok_btn.setStyleSheet(
+            f"QPushButton {{ background: {surf}; color: {gold}; border: 1px solid {line_hi}; border-radius: 6px; font-size: 11.5px; font-weight: 600; }}"
+            f"QPushButton:hover {{ background: {surf_hi}; }}"
+        )
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        tk = THEME_TOKENS[self._dn]
+        r = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
+        path = QPainterPath()
+        path.addRoundedRect(r, 10.0, 10.0)
+        if self._bg_pix is None:
+            asset = RIME_DIR / "assets" / f"hub_bg_{self._dn}.png"
+            if asset.is_file():
+                raw = QPixmap(str(asset))
+                if not raw.isNull():
+                    self._bg_pix = raw
+        p.save()
+        p.setClipPath(path)
+        p.fillPath(path, QColor("#FBF7EE" if self._dn == "day" else "#171A20"))
+        if self._bg_pix is not None:
+            pw, ph = self._bg_pix.width(), self._bg_pix.height()
+            inset = 28
+            inner_w = max(1, pw - inset * 2)
+            src_h = min(max(1, ph - inset * 2), int(inner_w * (self.height() / max(1.0, float(self.width())))))
+            p.drawPixmap(r, self._bg_pix, QRectF(inset, inset, inner_w, src_h))
+        p.restore()
+        bd = QColor("#9E7229" if self._dn == "day" else "#DFB970")
+        bd.setAlpha(185)
+        p.setPen(QPen(bd, 1.05))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(path)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._drag_pos is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        self._drag_pos = None
+
+
 # ── 素玄桌面悬浮状态栏 ───────────────────────────────────────────────────────
 class XuanjinFloatingBar(QWidget):
     voice_state_sig = Signal(bool)
     voice_level_sig = Signal(float)
     voice_phase_sig = Signal(str, str)
     voice_status_sig = Signal(str)
+    voice_commit_err_sig = Signal(object)
+    ime_key_tap_sig = Signal(str)
 
     def __init__(self) -> None:
         super().__init__(None)
@@ -2427,6 +2841,10 @@ class XuanjinFloatingBar(QWidget):
         self._side_expand_t: float = 0.0
         self._side_hover_zone: Optional[str] = None
         self._side_press_zone: Optional[str] = None
+        self._side_hover_armed_zone: Optional[str] = None
+        self._side_triggered_zone: Optional[str] = None
+        self._side_hover_progress: float = 0.0
+        self._side_last_trigger_ts: float = 0.0
         self._dock_anchor_cy: Optional[int] = None
         self._side_want_expand: bool = False
         self._pressed: bool = False
@@ -2448,6 +2866,19 @@ class XuanjinFloatingBar(QWidget):
         self._side_collapse_timer.setSingleShot(True)
         self._side_collapse_timer.setInterval(260)
         self._side_collapse_timer.timeout.connect(self._on_side_collapse_timeout)
+
+        # 靠边快捷开关悬停意图触发（700ms 停留触发一次，移出再进才允许下次触发，防路过误触与反复连切）
+        self._side_hover_timer = QTimer(self)
+        self._side_hover_timer.setSingleShot(True)
+        self._side_hover_timer.setInterval(700)
+        self._side_hover_timer.timeout.connect(self._on_side_hover_trigger)
+
+        self._side_hover_anim = QVariantAnimation(self)
+        self._side_hover_anim.setDuration(700)
+        self._side_hover_anim.setStartValue(0.0)
+        self._side_hover_anim.setEndValue(1.0)
+        self._side_hover_anim.setEasingCurve(QEasingCurve.Type.OutQuad)
+        self._side_hover_anim.valueChanged.connect(self._on_side_hover_progress)
 
         self._fuse_from_pos: Optional[QPoint] = None
         self._fuse_to_pos: Optional[QPoint] = None
@@ -2496,16 +2927,37 @@ class XuanjinFloatingBar(QWidget):
 
         self._voice_hud = VoiceCaretHud(self._dn, bar_owner=self)
         self._voice_toast = VoiceToastPopup(self._dn, owner=self)
+        self._elev_popup: Optional[ElevationConfirmPopup] = None
+        self._elev_dismissed_procs: set = set()
         self.voice_state_sig.connect(self._apply_voice_ui_state, Qt.ConnectionType.QueuedConnection)
         self.voice_level_sig.connect(self._on_voice_level, Qt.ConnectionType.QueuedConnection)
         self.voice_phase_sig.connect(self._voice_hud.set_phase, Qt.ConnectionType.QueuedConnection)
         self.voice_status_sig.connect(self._on_voice_status, Qt.ConnectionType.QueuedConnection)
+        self.voice_commit_err_sig.connect(self._on_voice_commit_error, Qt.ConnectionType.QueuedConnection)
         self._voice_ctrl = VoiceDictationController(
             on_state_changed=lambda active: self.voice_state_sig.emit(bool(active)),
             on_status=lambda msg: self.voice_status_sig.emit(str(msg)),
             on_level=lambda lvl: self.voice_level_sig.emit(float(lvl)),
             on_phase=lambda phase, txt: self.voice_phase_sig.emit(str(phase), str(txt)),
+            on_commit_error=lambda detail: self.voice_commit_err_sig.emit(dict(detail)),
         )
+
+        # 小狼毫真实中英文状态双向同步（轮询真实 IME 状态 + 被动监听物理 Shift/Caps）
+        self._my_pid = os.getpid()
+        self._ime_live_classes: set = set()
+        self._ime_last_cls: str = ""
+        self._ime_toggle_seq: int = 0
+        self.ime_key_tap_sig.connect(self._on_physical_lang_key_tap, Qt.ConnectionType.QueuedConnection)
+        self._shift_watcher = _ShiftKeyWatcher(lambda kind: self.ime_key_tap_sig.emit(str(kind)))
+        self._shift_watcher.start()
+        self._ime_poll_timer = QTimer(self)
+        self._ime_poll_timer.setInterval(260)
+        self._ime_poll_timer.timeout.connect(self._poll_real_lang_state)
+        self._ime_poll_timer.start()
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.aboutToQuit.connect(self._shutdown_ime_watcher)
+        QTimer.singleShot(180, self._poll_real_lang_state)
 
         self._logo_handle = _SvgMiniWidget("wolf_brush", 16, self._bar_inner)
         self._logo_handle.setToolTip("按住任意位置拖动（拖至上/左/右边缘自动贴边）")
@@ -2641,6 +3093,14 @@ class XuanjinFloatingBar(QWidget):
                 self._toggle_voice()
             elif msg == "voice_stop":
                 self._voice_ctrl.stop()
+            elif msg.startswith("uipi_blocked:"):
+                proc_disp = msg.split(":", 1)[1].strip() or "目标软件"
+                self._on_voice_commit_error({
+                    "ok": False,
+                    "reason": "uipi_blocked",
+                    "can_elevate": True,
+                    "proc_name": proc_disp,
+                })
             elif msg in ("voice_state:1", "voice_state:0"):
                 self._apply_voice_ui_state(msg.endswith(":1"), broadcast_kb=False)
 
@@ -2676,6 +3136,8 @@ class XuanjinFloatingBar(QWidget):
         for btn in (self._btn_lang, self._btn_punct, self._btn_voice, self._btn_kb, self._btn_hub):
             btn.set_theme(self._dn)
         self._voice_hud.set_theme(self._dn)
+        if self._elev_popup is not None and self._elev_popup.isVisible():
+            self._elev_popup.set_theme(self._dn)
         _send_kb_udp(f"theme:{self._dn}")
         self.update()
 
@@ -2825,9 +3287,81 @@ class XuanjinFloatingBar(QWidget):
             save_bar_state(self._st)
         self.update()
 
+    def _cancel_side_hover_dwell(self, clear_triggered: bool = False) -> None:
+        self._side_hover_timer.stop()
+        self._side_hover_anim.stop()
+        self._side_hover_armed_zone = None
+        if clear_triggered:
+            self._side_triggered_zone = None
+        if self._side_hover_progress > 0.0:
+            self._side_hover_progress = 0.0
+            self.update()
+
+    def _on_side_hover_progress(self, val) -> None:
+        if self._side_hover_armed_zone in ("voice", "kb"):
+            self._side_hover_progress = max(0.0, min(1.0, float(val)))
+            self.update()
+
+    def _update_side_hover_zone(self, new_zone: Optional[str]) -> None:
+        if new_zone != self._side_hover_zone:
+            self._side_hover_zone = new_zone
+            self.setCursor(Qt.CursorShape.PointingHandCursor if new_zone else Qt.CursorShape.ArrowCursor)
+            self._cancel_side_hover_dwell(clear_triggered=False)
+            if self._side_triggered_zone != new_zone:
+                self._side_triggered_zone = None
+            if (
+                self._is_docked
+                and self._dock_side in ("left", "right")
+                and self._side_expand_t >= 0.45
+                and not self._pressed
+                and not self._menu_open
+                and new_zone in ("voice", "kb")
+                and new_zone != self._side_triggered_zone
+            ):
+                self._side_hover_armed_zone = new_zone
+                self._side_hover_progress = 0.0
+                self._side_hover_anim.start()
+                self._side_hover_timer.start()
+            self.update()
+        elif (
+            new_zone in ("voice", "kb")
+            and self._side_expand_t >= 0.45
+            and self._side_hover_armed_zone is None
+            and new_zone != self._side_triggered_zone
+            and not self._pressed
+            and not self._menu_open
+        ):
+            self._side_hover_armed_zone = new_zone
+            self._side_hover_progress = 0.0
+            self._side_hover_anim.start()
+            self._side_hover_timer.start()
+
+    def _on_side_hover_trigger(self) -> None:
+        zone = self._side_hover_armed_zone
+        self._side_hover_armed_zone = None
+        self._side_hover_anim.stop()
+        self._side_hover_progress = 0.0
+        if not (self._is_docked and self._dock_side in ("left", "right")):
+            self.update()
+            return
+        if self._pressed or self._menu_open or self._side_expand_t < 0.45:
+            self.update()
+            return
+        if zone not in ("voice", "kb") or zone != self._side_hover_zone or zone == self._side_triggered_zone:
+            self.update()
+            return
+        self._side_triggered_zone = zone
+        self._side_last_trigger_ts = time.monotonic()
+        if zone == "voice":
+            self._toggle_voice()
+        elif zone == "kb":
+            self.toggle_keyboard()
+        self.update()
+
     def _expand_from_dock(self, temporary: bool, cursor_global: Optional[QPoint] = None) -> None:
         self._recollapse_timer.stop()
         self._side_collapse_timer.stop()
+        self._cancel_side_hover_dwell(clear_triggered=True)
         self._side_expand_anim.stop()
         self._side_expand_t = 0.0
         self._side_want_expand = False
@@ -2940,6 +3474,7 @@ class XuanjinFloatingBar(QWidget):
             return
         self._side_want_expand = False
         self._side_hover_zone = None
+        self._cancel_side_hover_dwell(clear_triggered=True)
         if self._side_expand_t <= 0.001:
             self._side_expand_t = 0.0
             self._resize_side_window_centered(SIDE_TAB_H + SIDE_V_PAD * 2)
@@ -2995,12 +3530,90 @@ class XuanjinFloatingBar(QWidget):
             return "kb"
         return "logo"
 
+    def _shutdown_ime_watcher(self) -> None:
+        try:
+            self._ime_poll_timer.stop()
+        except Exception:
+            pass
+        try:
+            self._shift_watcher.stop()
+        except Exception:
+            pass
+
+    def _apply_zh_mode(self, is_zh: bool, persist: bool = True) -> None:
+        new_zh = bool(is_zh)
+        old_zh = bool(self._st.get("zh_mode", True))
+        self._st["zh_mode"] = new_zh
+        self._btn_lang.set_svg("lang_zh" if new_zh else "lang_en")
+        if new_zh != old_zh:
+            if persist:
+                save_bar_state(self._st)
+            _send_kb_udp(f"lang_state:{1 if new_zh else 0}")
+
+    def _poll_real_lang_state(self) -> None:
+        real_zh, cls_name, _is_zh_layout = _query_foreground_ime_state(skip_pid=self._my_pid)
+        if cls_name:
+            self._ime_last_cls = cls_name
+        if real_zh is None:
+            return
+        cur_zh = bool(self._st.get("zh_mode", True))
+        if real_zh != cur_zh:
+            if cls_name:
+                self._ime_live_classes.add(cls_name)
+            self._apply_zh_mode(real_zh, persist=True)
+
+    def _verify_lang_after_action(self, seq: int, before_zh: Optional[bool], cls_name: str, is_zh_layout: bool, fallback_zh: bool, is_final: bool) -> None:
+        if seq != self._ime_toggle_seq:
+            return
+        after_zh, cur_cls, cur_zh_layout = _query_foreground_ime_state(skip_pid=self._my_pid)
+        eff_cls = cur_cls or cls_name
+        if after_zh is not None and before_zh is not None and after_zh != before_zh:
+            if eff_cls:
+                self._ime_live_classes.add(eff_cls)
+            self._apply_zh_mode(after_zh, persist=True)
+            return
+        if not is_final:
+            return
+        if after_zh is None:
+            if is_zh_layout or cur_zh_layout:
+                self._apply_zh_mode(fallback_zh, persist=True)
+            return
+        if eff_cls in self._ime_live_classes:
+            self._apply_zh_mode(after_zh, persist=True)
+        elif cur_zh_layout:
+            # 尚未验证此窗口类是否通过 WM_IME_CONTROL 暴露切换结果时，兜底翻转一次，后续轮询仍可自动纠偏
+            self._apply_zh_mode(fallback_zh, persist=True)
+
+    def _on_physical_lang_key_tap(self, kind: str) -> None:
+        cur_now, cls_name, is_zh_layout = _query_foreground_ime_state(skip_pid=self._my_pid)
+        if cls_name:
+            self._ime_last_cls = cls_name
+        if not is_zh_layout and cur_now is False:
+            return
+        cur_zh = bool(self._st.get("zh_mode", True))
+        # 若信号抵达主线程时小狼毫已完成切换，直接同步真实新状态并标记该窗口支持直读
+        if cur_now is not None and cur_now != cur_zh:
+            if cls_name:
+                self._ime_live_classes.add(cls_name)
+            self._apply_zh_mode(cur_now, persist=True)
+            return
+        self._ime_toggle_seq += 1
+        seq = self._ime_toggle_seq
+        ref_before = cur_now if cur_now is not None else cur_zh
+        fallback_zh = not cur_zh
+        QTimer.singleShot(45, lambda: self._verify_lang_after_action(seq, ref_before, cls_name, is_zh_layout, fallback_zh, False))
+        QTimer.singleShot(160, lambda: self._verify_lang_after_action(seq, ref_before, cls_name, is_zh_layout, fallback_zh, True))
+
     def _toggle_lang(self) -> None:
+        before_zh, cls_name, is_zh_layout = _query_foreground_ime_state(skip_pid=self._my_pid)
+        cur_zh = bool(self._st.get("zh_mode", True))
+        ref_before = before_zh if before_zh is not None else cur_zh
+        fallback_zh = not ref_before
+        self._ime_toggle_seq += 1
+        seq = self._ime_toggle_seq
         send_vk_tap(0x10)
-        self._st["zh_mode"] = not self._st.get("zh_mode", True)
-        self._btn_lang.set_svg("lang_zh" if self._st["zh_mode"] else "lang_en")
-        save_bar_state(self._st)
-        _send_kb_udp(f"lang_state:{1 if self._st['zh_mode'] else 0}")
+        QTimer.singleShot(55, lambda: self._verify_lang_after_action(seq, ref_before, cls_name, is_zh_layout, fallback_zh, False))
+        QTimer.singleShot(170, lambda: self._verify_lang_after_action(seq, ref_before, cls_name, is_zh_layout, fallback_zh, True))
 
     def _toggle_punct(self) -> None:
         send_vk_combo(0xBE, ["ctrl"])
@@ -3016,13 +3629,63 @@ class XuanjinFloatingBar(QWidget):
         txt = (msg or "").strip()
         if not txt or txt.startswith("已上屏"):
             return
-        is_err = not ("剪贴板" in txt or "已自动轮切" in txt)
+        is_err = not ("剪贴板" in txt or "已自动轮切" in txt or "已取消管理员" in txt) or ("未改动剪贴板" in txt) or ("权限较高" in txt) or ("不完整" in txt) or ("拒绝模拟输入" in txt)
         self._voice_toast.set_theme(self._dn)
-        self._voice_toast.show_message(txt, is_error=is_err, duration_ms=4600 if is_err else 4200)
+        self._voice_toast.show_message(txt, is_error=is_err, duration_ms=4800 if is_err else 4200)
+
+    def _on_voice_commit_error(self, detail: object) -> None:
+        if not isinstance(detail, dict):
+            return
+        if not detail.get("can_elevate") or is_current_process_elevated():
+            return
+        proc = str(detail.get("proc_name") or "目标软件").strip()
+        if proc in self._elev_dismissed_procs:
+            return
+        if self._elev_popup is not None and self._elev_popup.isVisible():
+            return
+
+        def _dismiss() -> None:
+            self._elev_dismissed_procs.add(proc)
+
+        def _confirm() -> None:
+            self._relaunch_bar_elevated()
+
+        self._elev_popup = ElevationConfirmPopup(self._dn, proc, _confirm, _dismiss)
+        self._elev_popup.show()
+        self._elev_popup.raise_()
+        self._elev_popup.activateWindow()
+
+    def _relaunch_bar_elevated(self) -> None:
+        exe = str(PYTHONW_EXE if PYTHONW_EXE.exists() else sys.executable)
+        script = str(Path(__file__).resolve())
+        kb_was_running = _is_kb_web_running()
+        params = f'"{script}" --elevated-restart'
+        if kb_was_running:
+            params += " --relaunch-kb"
+        try:
+            rc = int(ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, str(RIME_DIR), 1))
+        except Exception:
+            rc = 0
+        if rc > 32:
+            if kb_was_running:
+                try:
+                    _send_kb_udp("quit")
+                except Exception:
+                    pass
+            try:
+                self._voice_ctrl.stop()
+            except Exception:
+                pass
+            QTimer.singleShot(120, QApplication.quit)
+        else:
+            self._voice_toast.set_theme(self._dn)
+            self._voice_toast.show_message("已取消管理员权限授权，悬浮条继续保持普通权限", is_error=False, duration_ms=4200)
 
     def _step_dock_voice_anim(self) -> None:
         self._dock_voice_tick += 1
         if self._is_docked or self._voice_active:
+            if self._voice_active:
+                self._btn_voice.update()
             self.update()
         else:
             self._dock_voice_timer.stop()
@@ -3162,6 +3825,7 @@ class XuanjinFloatingBar(QWidget):
     def leaveEvent(self, event) -> None:
         self._hovered = False
         self._side_hover_zone = None
+        self._cancel_side_hover_dwell(clear_triggered=True)
         if self._temp_expanded_side and not self._is_docked and not self._pressed:
             self._recollapse_timer.start()
         elif self._is_docked and self._dock_side in ("left", "right") and not self._pressed and not self._menu_open:
@@ -3173,10 +3837,7 @@ class XuanjinFloatingBar(QWidget):
         if ev.type() == QEvent.Type.HoverMove and self._is_docked and self._dock_side in ("left", "right") and not self._pressed:
             pos = ev.position()
             new_zone = self._hit_side_zone(pos)
-            if new_zone != self._side_hover_zone:
-                self._side_hover_zone = new_zone
-                self.setCursor(Qt.CursorShape.PointingHandCursor if new_zone else Qt.CursorShape.ArrowCursor)
-                self.update()
+            self._update_side_hover_zone(new_zone)
         return super().event(ev)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
@@ -3186,6 +3847,7 @@ class XuanjinFloatingBar(QWidget):
                 self._pop_scale = 1.0
                 self._fuse_side = None
             self._side_collapse_timer.stop()
+            self._cancel_side_hover_dwell(clear_triggered=False)
             self._pressed = True
             self._moved_far = False
             self._dock_pull_px = 0.0
@@ -3266,9 +3928,15 @@ class XuanjinFloatingBar(QWidget):
                     save_bar_state(self._st)
                     self.update()
                 elif self._dock_side in ("left", "right") and zone == "voice":
-                    self._toggle_voice()
+                    if not (zone == self._side_triggered_zone and (time.monotonic() - self._side_last_trigger_ts) < 0.65):
+                        self._side_triggered_zone = zone
+                        self._side_last_trigger_ts = time.monotonic()
+                        self._toggle_voice()
                 elif self._dock_side in ("left", "right") and zone == "kb":
-                    self.toggle_keyboard()
+                    if not (zone == self._side_triggered_zone and (time.monotonic() - self._side_last_trigger_ts) < 0.65):
+                        self._side_triggered_zone = zone
+                        self._side_last_trigger_ts = time.monotonic()
+                        self.toggle_keyboard()
                 else:
                     self._expand_from_dock(temporary=True)
             else:
@@ -3312,11 +3980,21 @@ class XuanjinFloatingBar(QWidget):
             menu.addAction(act_dock_r)
 
         menu.addSeparator()
+        if is_current_process_elevated():
+            act_elev = QAction("当前已处于管理员权限", menu)
+            act_elev.setEnabled(False)
+            menu.addAction(act_elev)
+        else:
+            act_elev = QAction("以管理员身份重启（适配管理员窗口）", menu)
+            act_elev.triggered.connect(self._relaunch_bar_elevated)
+            menu.addAction(act_elev)
+
         act_quit = QAction("退出悬浮状态栏", menu)
         act_quit.triggered.connect(lambda: (_send_kb_udp("quit"), QApplication.quit()))
         menu.addAction(act_quit)
         self._menu_open = True
         self._side_collapse_timer.stop()
+        self._cancel_side_hover_dwell(clear_triggered=False)
         try:
             menu.exec(gpos)
         finally:
@@ -3428,16 +4106,17 @@ class XuanjinFloatingBar(QWidget):
 
         voice_on = bool(self._voice_active)
         kb_on = bool(self._kb_visible)
-        v_pulse = 0.5 + 0.5 * math.sin(self._dock_voice_tick * 0.24) if voice_on else 0.0
+        v_pulse = 0.5 + 0.5 * math.sin(self._dock_voice_tick * 0.14) if voice_on else 0.0
         is_day = (self._dn == "day")
 
-        bd_c = QColor(tk["border_hi"] if (voice_on or self._hovered or self._dock_dragging_axis or pull_ratio > 0.3 or t > 0.05) else tk["border"])
+        bd_c = QColor(tk["border_hi"] if (self._hovered or self._dock_dragging_axis or pull_ratio > 0.3 or t > 0.05) else tk["border"])
         if voice_on:
-            bd_c.setAlpha(int(175 + 75 * v_pulse))
-            bd_w = 1.2 + 0.25 * v_pulse
+            bd_c = QColor("#B9892C" if is_day else "#DFB970")
+            bd_c.setAlpha(int((142 if is_day else 132) + 34 * v_pulse))
+            bd_w = 0.95
         else:
-            bd_c.setAlpha(215 if (self._hovered or pull_ratio > 0.2 or t > 0.1) else int(tk.get("border_alpha", 140)))
-            bd_w = 0.95 + (0.25 if pull_ratio > 0.3 else 0.0)
+            bd_c.setAlpha(185 if (self._hovered or pull_ratio > 0.2 or t > 0.1) else int(tk.get("border_alpha", 140)))
+            bd_w = 0.95 + (0.2 if pull_ratio > 0.3 else 0.0)
         p.setPen(QPen(bd_c, bd_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawPath(stroke_path)
@@ -3446,10 +4125,11 @@ class XuanjinFloatingBar(QWidget):
         cy = card_rect.center().y()
         brand_col = tk.get("icon_brand", tk["icon"])
         hover_col = tk["icon_hover"]
-        g_bright = QColor("#C79232" if is_day else "#FAE3A8")
+        g_soft_ico = "#8B6016" if is_day else "#F2DAA0"
+        g_bright = QColor("#B9892C" if is_day else "#E8C97E")
         g_main = QColor("#9E7229" if is_day else "#DFB970")
 
-        # 悬停延伸时绘制上下两个快捷开关（上：语音输入，下：软键盘）及细腻分隔线
+        # 悬停延伸时绘制上下两个快捷开关（上：语音输入，下：软键盘）及细腻分隔线（统一微光 + 悬停接触进度）
         if t > 0.04:
             item_alpha = max(0.0, min(1.0, (t - 0.12) / 0.78))
             offset_y = 14.0 + (SIDE_BTN_OFFSET_Y - 14.0) * t
@@ -3462,51 +4142,29 @@ class XuanjinFloatingBar(QWidget):
 
             # 细腻分段刻线（上/下）
             div_c = QColor(tk["border"])
-            div_c.setAlpha(int(68 if is_day else 56))
-            p.setPen(QPen(div_c, 0.85, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            div_c.setAlpha(int(62 if is_day else 50))
+            p.setPen(QPen(div_c, 0.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             p.drawLine(QPointF(cx - 6.5, cy - 17.5 * t), QPointF(cx + 6.5, cy - 17.5 * t))
             p.drawLine(QPointF(cx - 6.5, cy + 17.5 * t), QPointF(cx + 6.5, cy + 17.5 * t))
 
-            # 上方按钮：语音输入
+            # 上方按钮：语音输入（微光态 + 悬停进度弧，去实心底块与角点）
             v_cy = cy - offset_y
             v_rect = QRectF(cx - btn_s * 0.5, v_cy - btn_s * 0.5, btn_s, btn_s)
             v_hov = (self._side_hover_zone == "voice")
-            if voice_on or v_hov:
-                pill_bg = QColor(g_main if voice_on else tk["border"])
-                pill_bg.setAlpha(int((82 if is_day else 74) if voice_on else (46 if is_day else 42)))
-                pill_bd = QColor(g_bright if voice_on else tk["border_hi"])
-                pill_bd.setAlpha(int(195 if voice_on else 135))
-                p.setBrush(pill_bg)
-                p.setPen(QPen(pill_bd, 0.9))
-                p.drawRoundedRect(v_rect, 6.5, 6.5)
-            v_ico_col = g_bright.name() if voice_on else (hover_col if v_hov else brand_col)
+            v_hp = self._side_hover_progress if self._side_hover_armed_zone == "voice" else 0.0
+            _draw_micro_glow_pill(p, v_rect, radius=6.5, dn=self._dn, active=voice_on, hovered=v_hov, pulse=v_pulse, hover_progress=v_hp)
+            v_ico_col = g_soft_ico if voice_on else (hover_col if v_hov else brand_col)
             v_ico_name = "voice_wave" if voice_on else "voice_mic"
             draw_rime_svg(p, v_ico_name, QRectF(cx - ico_s * 0.5, v_cy - ico_s * 0.5, ico_s, ico_s), v_ico_col)
-            if voice_on:
-                dot_c = QColor(g_bright)
-                dot_c.setAlpha(int(175 + 80 * v_pulse))
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(dot_c)
-                p.drawEllipse(QPointF(cx + 7.2, v_cy - 7.2), 1.9, 1.9)
 
-            # 下方按钮：软键盘
+            # 下方按钮：软键盘（微光态 + 悬停进度弧，去实心底块与角点）
             k_cy = cy + offset_y
             k_rect = QRectF(cx - btn_s * 0.5, k_cy - btn_s * 0.5, btn_s, btn_s)
             k_hov = (self._side_hover_zone == "kb")
-            if kb_on or k_hov:
-                pill_bg = QColor(g_main if kb_on else tk["border"])
-                pill_bg.setAlpha(int((74 if is_day else 66) if kb_on else (46 if is_day else 42)))
-                pill_bd = QColor(g_bright if kb_on else tk["border_hi"])
-                pill_bd.setAlpha(int(180 if kb_on else 135))
-                p.setBrush(pill_bg)
-                p.setPen(QPen(pill_bd, 0.9))
-                p.drawRoundedRect(k_rect, 6.5, 6.5)
-            k_ico_col = g_bright.name() if kb_on else (hover_col if k_hov else brand_col)
+            k_hp = self._side_hover_progress if self._side_hover_armed_zone == "kb" else 0.0
+            _draw_micro_glow_pill(p, k_rect, radius=6.5, dn=self._dn, active=kb_on, hovered=k_hov, pulse=0.0, hover_progress=k_hp)
+            k_ico_col = g_soft_ico if kb_on else (hover_col if k_hov else brand_col)
             draw_rime_svg(p, "soft_keyboard", QRectF(cx - ico_s * 0.5, k_cy - ico_s * 0.5, ico_s, ico_s), k_ico_col)
-            if kb_on:
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(g_bright)
-                p.drawEllipse(QPointF(cx + 7.2, k_cy - 7.2), 1.9, 1.9)
 
             p.restore()
 
@@ -3516,7 +4174,7 @@ class XuanjinFloatingBar(QWidget):
         if logo_hov:
             p.save()
             l_bg = QColor(tk["border"])
-            l_bg.setAlpha(42 if is_day else 38)
+            l_bg.setAlpha(28 if is_day else 24)
             p.setBrush(l_bg)
             p.setPen(Qt.PenStyle.NoPen)
             p.drawRoundedRect(QRectF(cx - 11.0, cy - 11.5, 22.0, 23.0), 6.0, 6.0)
@@ -3524,24 +4182,29 @@ class XuanjinFloatingBar(QWidget):
         s = 17.5
         draw_rime_svg(p, "wolf_seal_vert", QRectF(cx - s / 2.0, cy - s / 2.0, s, s), icon_col)
 
-        # 静止态（未悬停延伸）保持 100% 原样：仅在语音开启时显示顶部呼吸点与底部 3 根迷你声纹，平时显示上下刻线
+        # 静止态（未悬停延伸）：语音开启时仅保留柔和微光点与轻量迷你声纹，不刺眼
+        # 完整条与靠边展开态均保持完全一致的无框柔光效果
         if t < 0.25:
             idle_alpha = max(0.0, 1.0 - t / 0.25)
             p.save()
             p.setOpacity(idle_alpha)
             if voice_on:
                 halo = QColor(g_bright)
-                halo.setAlpha(int(55 + 65 * v_pulse))
+                halo.setAlpha(int(26 + 30 * v_pulse))
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(halo)
-                p.drawEllipse(QPointF(cx, cy - 15.0), 3.6 + 0.8 * v_pulse, 3.6 + 0.8 * v_pulse)
-                p.setBrush(g_bright)
-                p.drawEllipse(QPointF(cx, cy - 15.0), 1.8, 1.8)
+                p.drawEllipse(QPointF(cx, cy - 15.0), 3.4 + 0.6 * v_pulse, 3.4 + 0.6 * v_pulse)
+                dot_c = QColor(g_bright)
+                dot_c.setAlpha(int(175 + 45 * v_pulse))
+                p.setBrush(dot_c)
+                p.drawEllipse(QPointF(cx, cy - 15.0), 1.45, 1.45)
                 lvl = max(0.18, self._dock_voice_level)
-                p.setBrush(g_main)
+                wave_c = QColor(g_main)
+                wave_c.setAlpha(int(155 + 45 * v_pulse))
+                p.setBrush(wave_c)
                 for idx, wgt in enumerate((0.68, 1.0, 0.72)):
-                    wave = 0.5 + 0.5 * math.sin(self._dock_voice_tick * 0.42 + idx * 1.4)
-                    bh = max(2.6, min(8.2, 2.8 + (3.2 * wave + 3.8 * lvl) * wgt))
+                    wave = 0.5 + 0.5 * math.sin(self._dock_voice_tick * 0.34 + idx * 1.4)
+                    bh = max(2.4, min(7.4, 2.5 + (2.6 * wave + 3.2 * lvl) * wgt))
                     bx = cx - 4.5 + idx * 3.6
                     p.drawRoundedRect(QRectF(bx, cy + 15.5 - bh * 0.5, 1.8, bh), 0.9, 0.9)
             else:
@@ -3661,8 +4324,17 @@ def main() -> int:
     _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
     _k32.CreateMutexW.restype = wintypes.HANDLE
+    _elev_restart = "--elevated-restart" in sys.argv
     h = _k32.CreateMutexW(None, False, mutex_name)
     _err = ctypes.get_last_error()
+    if _elev_restart and ((not h) or _err in (5, 183)):
+        _deadline = time.monotonic() + 5.0
+        while time.monotonic() < _deadline:
+            time.sleep(0.15)
+            h = _k32.CreateMutexW(None, False, mutex_name)
+            _err = ctypes.get_last_error()
+            if h and _err not in (5, 183):
+                break
     if (not h) or _err in (5, 183):
         if "--open-kb" in sys.argv:
             try:
@@ -3678,6 +4350,8 @@ def main() -> int:
     app.setQuitOnLastWindowClosed(False)
     bar = XuanjinFloatingBar()
     bar.show()
+    if "--relaunch-kb" in sys.argv:
+        QTimer.singleShot(350, bar.show_keyboard)
     if "--open-kb" in sys.argv:
         bar.show_keyboard()
     return app.exec()
