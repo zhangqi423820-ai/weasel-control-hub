@@ -104,7 +104,7 @@ def _tool_update_rime_settings(args: Dict[str, Any]) -> Dict[str, Any]:
     need_theme_sync = False
 
     valid_appearance = {"system", "day", "night"}
-    valid_highlight = {"gold", "vermilion", "ink"}
+    valid_highlight = set(rh.SKIN_NAMES.keys())
     valid_shift = {k for k, _ in rh.SHIFT_MODES}
     valid_caps = {k for k, _ in rh.CAPS_MODES}
     valid_kb_switch = {"brown", "blue", "red", "game", "silent"}
@@ -524,7 +524,7 @@ TOOLS: List[Tuple[Dict[str, Any], Callable[[Dict[str, Any]], Dict[str, Any]]]] =
                 "type": "object",
                 "properties": {
                     "appearance_mode": {"type": "string", "enum": ["system", "day", "night"], "description": "外观主题模式"},
-                    "highlight_style": {"type": "string", "enum": ["gold", "vermilion", "ink"], "description": "候选框高亮风格"},
+                    "highlight_style": {"type": "string", "enum": list(rh.SKIN_NAMES.keys()), "description": "候选框高亮风格（gold 鎏金 / seal 朱砂 / ink 浓墨）"},
                     "horizontal": {"type": "boolean", "description": "是否横排候选框"},
                     "page_size": {"type": "integer", "minimum": 3, "maximum": 10, "description": "每页候选词数量"},
                     "font_face": {"type": "string", "description": "候选框字体名称"},
