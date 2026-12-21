@@ -1523,13 +1523,13 @@ class _SvgMiniWidget(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         cx, cy = self.width() / 2.0, self.height() / 2.0
         draw_s = self._icon_draw_size if self._icon_draw_size is not None else (self.width() - 1.0)
-        if self._mcp_connected:
-            draw_mcp_connected_aura(p, cx, cy, draw_s, self._mcp_dn, self._mcp_tick)
         rect = QRectF(cx - draw_s / 2.0, cy - draw_s / 2.0, draw_s, draw_s)
         draw_rime_svg(p, self._svg_name, rect, self._color)
+        if self._mcp_connected:
+            draw_mcp_connected_dot(p, cx, cy, draw_s, self._mcp_dn, self._mcp_tick)
 
 
-def draw_mcp_connected_aura(
+def draw_mcp_connected_dot(
     p: QPainter,
     cx: float,
     cy: float,
@@ -1537,68 +1537,43 @@ def draw_mcp_connected_aura(
     dn: str,
     tick: int,
 ) -> None:
-    """素玄·翠玉暖金融合柔光：清晰翠绿玉光与暖金自然交融（无灰雾、无转圈弧线、无孤立圆点）。"""
+    """MCP 在线极简呼吸翠玉小点：浮于狼毫图标右上角，图标本体保持纯净原样。"""
     is_day = (dn == "day")
-    # 约 3.2 秒舒缓呼吸周期（80ms/帧）
-    breath = 0.5 + 0.5 * math.sin(tick * 0.155)
+    jade = QColor("#169E6D" if is_day else "#22C98E")
+    jade_hi = QColor("#69CFA8" if is_day else "#8DF0CB")
+    # 约 2.8 秒柔和呼吸周期（80ms/帧）
+    breath = 0.5 + 0.5 * math.sin(tick * 0.18)
 
-    # 清晰翡翠翠玉 + 纯净暖金（去除低饱和灰调，交融处呈现温润黄玉质感）
-    jade = QColor("#12A872" if is_day else "#18C98A")
-    jade_mid = QColor("#2AC28C" if is_day else "#36E2A4")
-    gold = QColor("#CC9B32" if is_day else "#E8C058")
+    dx = cx + icon_size * 0.48
+    dy = cy - icon_size * 0.42
 
     p.save()
     p.setPen(Qt.PenStyle.NoPen)
 
-    # 1. 底层宽域翠玉柔光（向外平滑消散，零硬边）
-    r_outer = icon_size * (1.04 + 0.08 * breath)
-    g_outer = QRadialGradient(cx, cy, r_outer)
-    o0 = QColor(jade)
-    o0.setAlpha(int((82 if is_day else 108) + (28 if is_day else 34) * breath))
-    o1 = QColor(jade_mid)
-    o1.setAlpha(int((48 if is_day else 62) + (16 if is_day else 20) * breath))
-    o2 = QColor(gold)
-    o2.setAlpha(int((20 if is_day else 26) + (8 if is_day else 10) * breath))
-    o3 = QColor(jade)
-    o3.setAlpha(0)
-    g_outer.setColorAt(0.0, o0)
-    g_outer.setColorAt(0.42, o1)
-    g_outer.setColorAt(0.74, o2)
-    g_outer.setColorAt(1.0, o3)
-    p.setBrush(g_outer)
-    p.drawEllipse(QPointF(cx, cy), r_outer, r_outer)
+    # 柔和外晕呼吸
+    halo_r = 2.6 + 1.55 * breath
+    halo = QColor(jade)
+    halo.setAlpha(int((42 if is_day else 54) + (68 if is_day else 82) * breath))
+    p.setBrush(halo)
+    p.drawEllipse(QPointF(dx, dy), halo_r, halo_r)
 
-    # 2. 内层暖金柔晕（轻微偏左上，与翠玉无缝融合）
-    r_gold = icon_size * (0.66 + 0.05 * breath)
-    gx, gy = cx - icon_size * 0.12, cy - icon_size * 0.10
-    g_gold = QRadialGradient(gx, gy, r_gold)
-    a0 = QColor(gold)
-    a0.setAlpha(int((66 if is_day else 82) + (18 if is_day else 24) * breath))
-    a1 = QColor(gold)
-    a1.setAlpha(int((26 if is_day else 34) + (8 if is_day else 10) * breath))
-    a2 = QColor(gold)
-    a2.setAlpha(0)
-    g_gold.setColorAt(0.0, a0)
-    g_gold.setColorAt(0.52, a1)
-    g_gold.setColorAt(1.0, a2)
-    p.setBrush(g_gold)
-    p.drawEllipse(QPointF(gx, gy), r_gold, r_gold)
+    # 细微底色隔离圈，避免与图标笔画粘连
+    ring = QColor("#FDF7EF" if is_day else "#11151B")
+    ring.setAlpha(215)
+    p.setBrush(ring)
+    p.drawEllipse(QPointF(dx, dy), 2.25, 2.25)
 
-    # 3. 内层翡翠透晕（轻微偏右下，与暖金叠融出温润玉色层次）
-    r_jade = icon_size * (0.68 + 0.05 * breath)
-    jx, jy = cx + icon_size * 0.11, cy + icon_size * 0.08
-    g_jade = QRadialGradient(jx, jy, r_jade)
-    j0 = QColor(jade)
-    j0.setAlpha(int((78 if is_day else 104) + (24 if is_day else 32) * breath))
-    j1 = QColor(jade_mid)
-    j1.setAlpha(int((34 if is_day else 46) + (12 if is_day else 16) * breath))
-    j2 = QColor(jade)
-    j2.setAlpha(0)
-    g_jade.setColorAt(0.0, j0)
-    g_jade.setColorAt(0.54, j1)
-    g_jade.setColorAt(1.0, j2)
-    p.setBrush(g_jade)
-    p.drawEllipse(QPointF(jx, jy), r_jade, r_jade)
+    # 翠玉主珠（轻微亮度呼吸）
+    core = QColor(jade)
+    core.setAlpha(int(215 + 40 * breath))
+    p.setBrush(core)
+    p.drawEllipse(QPointF(dx, dy), 1.65, 1.65)
+
+    # 左上微高光，呈温润玉珠质感
+    hi = QColor(jade_hi)
+    hi.setAlpha(int(175 + 65 * breath))
+    p.setBrush(hi)
+    p.drawEllipse(QPointF(dx - 0.42, dy - 0.42), 0.52, 0.52)
     p.restore()
 
 
@@ -3320,15 +3295,13 @@ class XuanjinFloatingBar(QWidget):
 
     def _sync_logo_mcp_visuals(self) -> None:
         tk = THEME_TOKENS[self._dn]
+        self._logo_handle.set_color(tk.get("icon_brand", tk["icon"]))
         if self._mcp_connected:
-            is_day = (self._dn == "day")
-            self._logo_handle.set_color("#8C6718" if is_day else "#E8D396")
             self._logo_handle.set_mcp_state(True, self._dn, self._mcp_tick)
             names = [str(s.get("client_name") or "MCP 客户端") for s in self._mcp_sessions]
             label = names[0] if len(names) == 1 else f"{len(names)} 个客户端"
             self.setToolTip(f"MCP 已接入（{label}）· 按住任意位置拖动（拖至上/左/右边缘自动贴边）")
         else:
-            self._logo_handle.set_color(tk.get("icon_brand", tk["icon"]))
             self._logo_handle.set_mcp_state(False, self._dn, 0)
             self.setToolTip("")
 
@@ -4371,19 +4344,16 @@ class XuanjinFloatingBar(QWidget):
 
             p.restore()
 
-        # 中央徽标：悬停logo区域时以同源无框微光提示可展开完整悬浮条；MCP 连接时呈现翠玉金灰融合柔光
+        # 中央徽标：图标本体保持纯净原样；MCP 在线时于右上角浮现呼吸翠玉微珠
         logo_hov = (t > 0.35 and self._side_hover_zone == "logo")
         mcp_on = bool(self._mcp_connected)
-        if mcp_on:
-            icon_col = "#8C6718" if is_day else "#E8D396"
-        else:
-            icon_col = hover_col if (logo_hov or voice_on or (self._hovered and t <= 0.35)) else brand_col
+        icon_col = hover_col if (logo_hov or voice_on or (self._hovered and t <= 0.35)) else brand_col
         if logo_hov:
             _draw_micro_glow_pill(p, QRectF(cx - 11.5, cy - 11.5, 23.0, 23.0), radius=6.5, dn=self._dn, active=False, hovered=True)
         s = 17.5
-        if mcp_on:
-            draw_mcp_connected_aura(p, cx, cy, s, self._dn, self._mcp_tick)
         draw_rime_svg(p, "wolf_seal_vert", QRectF(cx - s / 2.0, cy - s / 2.0, s, s), icon_col)
+        if mcp_on:
+            draw_mcp_connected_dot(p, cx, cy, s, self._dn, self._mcp_tick)
 
         # 静止态（未悬停延伸）：语音开启时仅保留柔和微光点与轻量迷你声纹，不刺眼
         # 完整条与靠边展开态均保持完全一致的无框柔光效果
@@ -4451,18 +4421,15 @@ class XuanjinFloatingBar(QWidget):
 
         mcp_on = bool(self._mcp_connected)
         is_day = (self._dn == "day")
-        if mcp_on:
-            icon_col = "#8C6718" if is_day else "#E8D396"
-        else:
-            icon_col = tk["icon_hover"] if (self._hovered or voice_on) else tk.get("icon_brand", tk["icon"])
+        icon_col = tk["icon_hover"] if (self._hovered or voice_on) else tk.get("icon_brand", tk["icon"])
         s = 19.0
         if voice_on:
             g_bright = QColor("#C79232" if is_day else "#FAE3A8")
             icx = card_rect.center().x() - 9.0
             icy = card_rect.center().y()
-            if mcp_on:
-                draw_mcp_connected_aura(p, icx, icy, s * 0.90, self._dn, self._mcp_tick)
             draw_rime_svg(p, "wolf_brush", QRectF(icx - s / 2.0, icy - s / 2.0, s, s), icon_col)
+            if mcp_on:
+                draw_mcp_connected_dot(p, icx, icy, s * 0.90, self._dn, self._mcp_tick)
             lvl = max(0.18, self._dock_voice_level)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(g_bright)
@@ -4474,9 +4441,9 @@ class XuanjinFloatingBar(QWidget):
         else:
             icx = card_rect.center().x()
             icy = card_rect.center().y()
-            if mcp_on:
-                draw_mcp_connected_aura(p, icx, icy, s * 0.90, self._dn, self._mcp_tick)
             draw_rime_svg(p, "wolf_brush", QRectF(icx - s / 2.0, icy - s / 2.0, s, s), icon_col)
+            if mcp_on:
+                draw_mcp_connected_dot(p, icx, icy, s * 0.90, self._dn, self._mcp_tick)
 
 
 def _install_crash_guard(tag: str) -> None:

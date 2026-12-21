@@ -3117,7 +3117,7 @@ class McpSetupDialog(_XuanjinSubDialog):
                 calls = int(s.get("tool_calls", 0))
                 parts.append(f"{cn}（已调用 {calls} 次）")
             self._st_title.setText(f"MCP 已接入 · {len(live)} 个在线会话")
-            self._st_desc.setText("实时连接中：" + "；".join(parts) + "。悬浮条与灵动岛的小狼毫图标已泛起翠玉金灰柔光。")
+            self._st_desc.setText("实时连接中：" + "；".join(parts) + "。悬浮条与灵动岛的小狼毫图标右上角已亮起翠玉呼吸微珠。")
         elif st == "configured":
             self._status_card.setStyleSheet(
                 f'QFrame#mcpStatusCard {{ background: {pal["sel_bg"]}; border: 1px solid {pal["line_active"]}; border-radius: 9px; }}'
