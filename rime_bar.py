@@ -1539,20 +1539,23 @@ def draw_mcp_connected_aura(
     dn: str,
     tick: int,
 ) -> None:
-    """素玄·玉金 MCP 连接态柔光底层：无硬边径向玉晕 + 极细流光双弧星轨。"""
+    """素玄·玉金 MCP 连接态动态光效：呼吸径向玉晕 + 双弧流星轨（含前端流光星点，约 3.4 秒/圈）。"""
     is_day = (dn == "day")
-    jade = QColor("#2F866E" if is_day else "#5CC4A6")
-    gold = QColor("#B58F44" if is_day else "#F2DAA0")
-    breath = 0.5 + 0.5 * math.sin(tick * 0.085)
+    jade = QColor("#2A846B" if is_day else "#5CC4A6")
+    jade_hi = QColor("#4AB596" if is_day else "#A8F3DA")
+    gold = QColor("#B58932" if is_day else "#F2DAA0")
+    gold_hi = QColor("#D4A84A" if is_day else "#FFF0C2")
+    # 约 2.2 秒完整呼吸周期（45ms/帧）
+    breath = 0.5 + 0.5 * math.sin(tick * 0.13)
 
     p.save()
-    # 1. 柔和消散的玉金径向微光（无硬边、无水波纹）
-    halo_r = icon_size * 0.78
+    # 1. 明显呼吸的玉金径向微光（无硬边、无水波纹）
+    halo_r = icon_size * (0.76 + 0.08 * breath)
     grad = QRadialGradient(cx, cy, halo_r)
     c0 = QColor(jade)
-    c0.setAlpha(int((54 if is_day else 74) + 24 * breath))
+    c0.setAlpha(int((42 if is_day else 52) + (56 if is_day else 74) * breath))
     c1 = QColor(gold)
-    c1.setAlpha(int((24 if is_day else 34) + 12 * breath))
+    c1.setAlpha(int((20 if is_day else 24) + (28 if is_day else 36) * breath))
     c2 = QColor(jade)
     c2.setAlpha(0)
     grad.setColorAt(0.0, c0)
@@ -1562,21 +1565,56 @@ def draw_mcp_connected_aura(
     p.setBrush(grad)
     p.drawEllipse(QPointF(cx, cy), halo_r, halo_r)
 
-    # 2. 极细双弧流光星轨（缓慢旋转，与快节奏语音律动明确区分）
-    arc_r = icon_size * 0.59
+    # 2. 双弧流光星轨（约 3.4 秒/圈，尾段渐淡 + 前端亮星点，小尺寸下一眼可见动态流动）
+    arc_r = icon_size * 0.60
     arc_rect = QRectF(cx - arc_r, cy - arc_r, arc_r * 2.0, arc_r * 2.0)
-    base_deg = (tick * 2.2) % 360.0
+    base_deg = (tick * 4.8) % 360.0
 
     p.setBrush(Qt.BrushStyle.NoBrush)
-    jade_arc = QColor(jade)
-    jade_arc.setAlpha(int((156 if is_day else 176) + 38 * breath))
-    p.setPen(QPen(jade_arc, 0.95, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-    p.drawArc(arc_rect, int(base_deg * 16), int(98 * 16))
+    # 翠玉主弧：渐隐拖尾 + 亮前段
+    jade_tail = QColor(jade)
+    jade_tail.setAlpha(int(68 if is_day else 78))
+    p.setPen(QPen(jade_tail, 0.85, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    p.drawArc(arc_rect, int((base_deg - 46.0) * 16), int(62 * 16))
 
-    gold_arc = QColor(gold)
-    gold_arc.setAlpha(int((165 if is_day else 160) + 34 * breath))
-    p.setPen(QPen(gold_arc, 0.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-    p.drawArc(arc_rect, int((base_deg + 180.0) * 16), int(78 * 16))
+    jade_head = QColor(jade)
+    jade_head.setAlpha(int((195 if is_day else 210) + 35 * breath))
+    p.setPen(QPen(jade_head, 1.25, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    p.drawArc(arc_rect, int(base_deg * 16), int(56 * 16))
+
+    # 鎏金副弧（对称 180°）：渐隐拖尾 + 亮前段
+    g_deg = (base_deg + 180.0) % 360.0
+    gold_tail = QColor(gold)
+    gold_tail.setAlpha(int(68 if is_day else 70))
+    p.setPen(QPen(gold_tail, 0.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    p.drawArc(arc_rect, int((g_deg - 40.0) * 16), int(54 * 16))
+
+    gold_head = QColor(gold)
+    gold_head.setAlpha(int((185 if is_day else 198) + 35 * breath))
+    p.setPen(QPen(gold_head, 1.15, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    p.drawArc(arc_rect, int(g_deg * 16), int(48 * 16))
+
+    # 3. 弧头流光星点（Qt 角度 0° 在右侧，逆时针为正，y 轴向下取负）
+    j_rad = math.radians(base_deg + 56.0)
+    jx = cx + arc_r * math.cos(j_rad)
+    jy = cy - arc_r * math.sin(j_rad)
+    p.setPen(Qt.PenStyle.NoPen)
+    j_glow = QColor(jade_hi)
+    j_glow.setAlpha(135 if is_day else 155)
+    p.setBrush(j_glow)
+    p.drawEllipse(QPointF(jx, jy), 2.35, 2.35)
+    p.setBrush(jade_hi)
+    p.drawEllipse(QPointF(jx, jy), 1.15, 1.15)
+
+    g_rad = math.radians(g_deg + 48.0)
+    gx = cx + arc_r * math.cos(g_rad)
+    gy = cy - arc_r * math.sin(g_rad)
+    g_glow = QColor(gold_hi)
+    g_glow.setAlpha(125 if is_day else 148)
+    p.setBrush(g_glow)
+    p.drawEllipse(QPointF(gx, gy), 2.0, 2.0)
+    p.setBrush(gold_hi)
+    p.drawEllipse(QPointF(gx, gy), 0.95, 0.95)
     p.restore()
 
 
@@ -1588,20 +1626,20 @@ def draw_mcp_connected_badge(
     dn: str,
     tick: int,
 ) -> None:
-    """素玄·翠玉 MCP 在线微珠：余光一眼识别已连接。"""
+    """素玄·翠玉 MCP 在线微珠：余光一眼识别已连接并随心跳呼吸。"""
     is_day = (dn == "day")
-    jade = QColor("#2F866E" if is_day else "#5CC4A6")
-    jade_hi = QColor("#74CEB2" if is_day else "#A4F0D6")
-    breath = 0.5 + 0.5 * math.sin(tick * 0.11)
+    jade = QColor("#2A846B" if is_day else "#5CC4A6")
+    jade_hi = QColor("#8BE2C8" if is_day else "#BAFAE4")
+    breath = 0.5 + 0.5 * math.sin(tick * 0.145)
     dx = cx + icon_size * 0.44
     dy = cy - icon_size * 0.40
 
     p.save()
     p.setPen(Qt.PenStyle.NoPen)
     outer = QColor(jade)
-    outer.setAlpha(int((58 if is_day else 72) + 46 * breath))
+    outer.setAlpha(int((42 if is_day else 52) + 88 * breath))
     p.setBrush(outer)
-    p.drawEllipse(QPointF(dx, dy), 3.3 + 0.55 * breath, 3.3 + 0.55 * breath)
+    p.drawEllipse(QPointF(dx, dy), 2.6 + 1.65 * breath, 2.6 + 1.65 * breath)
 
     # 微小深/浅描边衬托主珠，确保在任何图标笔触或底色上都锐利清楚
     ring_c = QColor("#FDF7EF" if is_day else "#11151B")
@@ -3090,7 +3128,7 @@ class XuanjinFloatingBar(QWidget):
         self._mcp_sessions: List[Dict] = []
         self._mcp_tick: int = 0
         self._mcp_anim_timer = QTimer(self)
-        self._mcp_anim_timer.setInterval(80)
+        self._mcp_anim_timer.setInterval(45)
         self._mcp_anim_timer.timeout.connect(self._step_mcp_anim)
 
         self._voice_hud = VoiceCaretHud(self._dn, bar_owner=self)
