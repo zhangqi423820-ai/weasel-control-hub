@@ -13,6 +13,9 @@ from ctypes import wintypes
 import json
 import math
 import os
+# 禁用 QtWebEngine 的 D3D11/GPU 合成，根治透明无边框窗口在 N 卡下持续泄漏数 GB 专用显存并与截屏冲突的问题
+if not os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS"):
+    os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = "--disable-gpu --disable-gpu-compositing"
 import socket
 import sys
 import time
